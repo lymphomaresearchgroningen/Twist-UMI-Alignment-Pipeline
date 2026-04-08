@@ -1,54 +1,43 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_consensus_preprocess.sh                                    v1.1.0
+# twist_umi_consensus_preprocess.sh                                    v1.2.0
 #
 # FASTQ (demultiplexed, PE150) -> duplex-consensus BAM preprocessing pipeline
-#
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
-#   "Processing Sequencing Data Utilizing Twist UMI Adapter System"
 #
-# KEY ASSUMPTION -- UMI LOCATION (verified from input FASTQ headers):
+# KEY ASSUMPTION -- UMI LOCATION:
 #   bcl2fastq/DRAGEN has already extracted the 5 bp Twist UMI from the read
-#   sequence and embedded it in the FASTQ read name as the last colon-delimited
-#   field (e.g. @instrument:...:tile:x:y:ATCTC+CGTGT). fgbio
-#   CopyUmiFromReadName is therefore used instead of ExtractUmisFromBam.
+#   sequence and placed it as the last colon-delimited field of the read name
+#   (e.g. @instrument:...:ATCTC+CGTGT). fgbio CopyUmiFromReadName is used.
 #
 # PIPELINE STEPS (per sample):
 #   01  Merge FASTQ lanes (cat for multi-lane; symlink for single lane)
 #   02  FastQC (raw)
-#   03  Cutadapt  -- adapter trimming (xGen / TruSeq sequences)
+#   03  Cutadapt -- adapter trimming
 #   04  FastQC (trimmed)
 #   05  picard FastqToSam          -> unaligned BAM
-#   06  fgbio CopyUmiFromReadName  -> RX tag from read-name UMI field
-#   07  picard SamToFastq          -> interleaved FASTQ
-#   08  bwa mem -p -Y + samtools sort -> aligned BAM
-#   09  picard MergeBamAlignment   -> merged BAM (aligned + UMI tags)
-#   10  GATK BQSR  [optional; enabled when --known-sites is supplied]
+#   06  fgbio CopyUmiFromReadName  -> RX tag
+#   07  picard SamToFastq          -> R1 + R2 FASTQ (non-interleaved)
+#   08  bwa mem + samtools sort    -> aligned BAM
+#   09  picard MergeBamAlignment   -> merged BAM
+#   10  GATK BQSR  [optional]
 #   11  picard CollectHsMetrics (pre-consensus)
 #   12  picard CollectAlignmentSummaryMetrics + CollectInsertSizeMetrics
-#   13  fgbio GroupReadsByUmi      (paired strategy, raw-tag RX)
+#   13  fgbio GroupReadsByUmi
 #   14  fgbio CallDuplexConsensusReads
-#   15  picard SamToFastq          -> consensus interleaved FASTQ
-#   16  bwa mem -p -Y + samtools sort -> aligned consensus BAM
-#   17  picard MergeBamAlignment   (consensus; retains duplex BAM tags)
+#   15  picard SamToFastq          -> consensus R1 + R2 FASTQ
+#   16  bwa mem + samtools sort    -> aligned consensus BAM
+#   17  picard MergeBamAlignment   (consensus)
 #   18  picard AddOrReplaceReadGroups -> final BAM
 #   19  picard CollectHsMetrics (post-consensus)
 #   20  samtools flagstat + idxstats
-#   21  MultiQC (runs after all samples complete)
+#   21  MultiQC
 #
 # USAGE:
 #   bash   twist_umi_consensus_preprocess.sh [OPTIONS]
 #   sbatch twist_umi_consensus_preprocess.sh [OPTIONS]
-#
-# EXAMPLE:
-#   bash twist_umi_consensus_preprocess.sh \
-#     --input-dir  /path/to/fastqs \
-#     --output-dir /path/to/output \
-#     --sample-sheet samples.txt \
-#     --reference  /ref/hg38.fa \
-#     --target-bed panel.bed
 # ==============================================================================
-# SBATCH directives (uncomment/adjust when submitting as a batch job):
+# SBATCH directives (uncomment/adjust for batch submission):
 #SBATCH --job-name=twist_umi_preprocess
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
@@ -61,18 +50,17 @@ set -euo pipefail
 IFS=$'\n\t'
 
 # -- Script identity ------------------------------------------------------------
-readonly SCRIPT_VERSION="1.1.0"
+readonly SCRIPT_VERSION="1.2.0"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
 
-# -- Compute defaults (respect SLURM environment if present) -------------------
+# -- Compute defaults -----------------------------------------------------------
 THREADS="${SLURM_CPUS_PER_TASK:-8}"
 SORT_THREADS=4
 JAVA_MEM="8g"
 
 # -- Module versions ------------------------------------------------------------
-# NOTE: multiqc module name is lowercase on this cluster.
 MOD_BWA="BWA/0.7.17-GCCcore-11.3.0"
 MOD_SAMTOOLS="SAMtools/1.17-GCCcore-11.3.0"
 MOD_FASTQC="FastQC/0.12.1-Java-11-LTS"
@@ -80,7 +68,8 @@ MOD_CUTADAPT="cutadapt/4.2-GCCcore-11.3.0"
 MOD_PICARD="picard/2.27.5-Java-15"
 MOD_FGBIO="fgbio/2.2.1-Java-8"
 MOD_GATK="GATK/4.3.0.0-GCCcore-11.3.0-Java-11"
-MOD_MULTIQC="multiqc/1.22.3-GCCcore-11.3.0"
+MOD_MULTIQC="multiqc/1.22.3-GCCcore-11.3.0"   # lowercase 'multiqc'
+MOD_R="R/4.4.2-foss-2022a-bare"                # optional; for InsertSizeMetrics PDF
 BASE_MODULES=""
 
 # -- Adapter sequences ----------------------------------------------------------
@@ -88,6 +77,8 @@ ADAPTER_R1="AGATCGGAAGAGCACACGTCTGAACTCCAGTCA"
 ADAPTER_R2="AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT"
 
 # -- Twist-recommended pipeline parameters -------------------------------------
+# MIN_READS is stored as a space-separated string; it is converted to an array
+# inside the CallDuplexConsensusReads step to bypass IFS=$'\n\t' word-splitting.
 MIN_READS="2 1 1"
 ERROR_RATE_PRE_UMI=45
 ERROR_RATE_POST_UMI=30
@@ -104,7 +95,7 @@ DO_BQSR=false
 DO_CLEANUP=false
 FORCE=false
 
-# -- Required arguments (filled by parse_args) ---------------------------------
+# -- Required arguments ---------------------------------------------------------
 INPUT_DIR=""
 OUTPUT_DIR=""
 SAMPLE_SHEET=""
@@ -131,16 +122,25 @@ step()  { printf "\n======  %s  ======\n" "$*"     | tee -a "${LOGFILE:-/dev/nul
 die()   { error "$*"; exit 1; }
 
 # run_tool LABEL CMD [ARGS...]
-#   Executes CMD with all stdout/stderr redirected to the log file.
-#   On failure: prints an error on screen pointing to the log, then returns
-#   non-zero so that set -e / the caller can handle it.
+#   Runs CMD with all stdout/stderr sent to the log file only.
+#   On failure: prints an error on screen and returns non-zero.
 run_tool() {
     local label="$1"; shift
     log "  -> ${label}"
     if ! "$@" >> "${LOGFILE}" 2>&1; then
         local rc=$?
-        error "  FAILED: ${label}  (exit ${rc}) -- full output in log: ${LOGFILE}"
+        error "  FAILED: ${label}  (exit ${rc}) -- details in log: ${LOGFILE}"
         return $rc
+    fi
+}
+
+# check_output FILE LABEL
+#   Verifies that FILE was produced by the previous step.
+#   Catches picard's occasional exit-code-0-on-exception behaviour.
+check_output() {
+    local file="$1" label="${2:-output}"
+    if [[ ! -f "$file" || ! -s "$file" ]]; then
+        die "Expected ${label} not found or empty: ${file}"
     fi
 }
 
@@ -162,10 +162,9 @@ REQUIRED
 
 OPTIONAL
   --bait-bed    FILE  Bait/probe BED  [default: same as --target-bed]
-  --known-sites FILE  VCF for BQSR (repeat for multiple files).
-                      Providing >=1 file enables BQSR automatically.
+  --known-sites FILE  VCF for BQSR (repeat for multiple files)
   --threads     INT   CPU threads  [default: \$SLURM_CPUS_PER_TASK or 8]
-  --java-mem    STR   Java heap size, e.g. 8g  [default: ${JAVA_MEM}]
+  --java-mem    STR   Java heap size  [default: ${JAVA_MEM}]
   --min-reads   STR   CallDuplexConsensusReads min-reads  [default: "${MIN_READS}"]
   --cleanup           Remove per-sample tmp files on success
   --force             Ignore checkpoints; re-run all steps
@@ -180,14 +179,9 @@ MODULE OVERRIDES
   --mod-fgbio STR     [default: ${MOD_FGBIO}]
   --mod-gatk STR      [default: ${MOD_GATK}]
   --mod-multiqc STR   [default: ${MOD_MULTIQC}]
+  --mod-r STR         [default: ${MOD_R}] (leave empty to skip R/PDF histogram)
 
   --help              Print this message and exit
-
-NOTES
-  - Reference must be indexed: bwa index + samtools faidx + CreateSequenceDictionary
-  - BED files may contain browser/track header lines and Windows line endings; both handled.
-  - For future per-sample parallelisation replace the main for-loop body with
-    GNU parallel or xargs -P.
 
 EOF
 }
@@ -220,6 +214,7 @@ parse_args() {
             --mod-fgbio)      MOD_FGBIO="$2";          shift 2 ;;
             --mod-gatk)       MOD_GATK="$2";           shift 2 ;;
             --mod-multiqc)    MOD_MULTIQC="$2";        shift 2 ;;
+            --mod-r)          MOD_R="$2";              shift 2 ;;
             --help|-h)        usage; exit 0 ;;
             *) die "Unknown argument: '$1'. See --help." ;;
         esac
@@ -243,29 +238,29 @@ validate_inputs() {
     [[ -f "$REFERENCE"    ]] || die "Reference FASTA not found: ${REFERENCE}"
     [[ -f "$TARGET_BED"   ]] || die "Target BED not found: ${TARGET_BED}"
     [[ -f "${REFERENCE}.fai" ]] \
-        || die "Reference .fai missing: ${REFERENCE}.fai  ->  samtools faidx ${REFERENCE}"
+        || die "Reference .fai missing. Run: samtools faidx ${REFERENCE}"
 
-    # Sequence dictionary (.dict)
+    # Sequence dictionary
     if   [[ -f "${REFERENCE%.fa}.dict"    ]]; then REFERENCE_DICT="${REFERENCE%.fa}.dict"
     elif [[ -f "${REFERENCE%.fasta}.dict" ]]; then REFERENCE_DICT="${REFERENCE%.fasta}.dict"
     elif [[ -f "${REFERENCE}.dict"        ]]; then REFERENCE_DICT="${REFERENCE}.dict"
     else
-        die "Picard sequence dictionary not found. Expected: ${REFERENCE%.fa*}.dict
+        die "Picard sequence dictionary not found for ${REFERENCE}
        Run: java -jar picard.jar CreateSequenceDictionary R=${REFERENCE}"
     fi
 
-    # BWA index (.bwt)
+    # BWA index
     local bwt_found=false
-    for bwt_candidate in "${REFERENCE}.bwt" "${REFERENCE%.fa}.bwt" "${REFERENCE%.fasta}.bwt"; do
-        [[ -f "$bwt_candidate" ]] && { bwt_found=true; break; }
+    for _bwt in "${REFERENCE}.bwt" "${REFERENCE%.fa}.bwt" "${REFERENCE%.fasta}.bwt"; do
+        [[ -f "$_bwt" ]] && { bwt_found=true; break; }
     done
-    [[ "$bwt_found" == true ]] || die "BWA index not found for ${REFERENCE}.  ->  bwa index ${REFERENCE}"
+    [[ "$bwt_found" == true ]] || die "BWA index (.bwt) not found. Run: bwa index ${REFERENCE}"
 
-    # Known-sites VCFs for BQSR
+    # Known-sites VCFs
     for vcf in "${KNOWN_SITES_LIST[@]+"${KNOWN_SITES_LIST[@]}"}"; do
         [[ -f "$vcf" ]] || die "Known-sites VCF not found: ${vcf}"
         [[ -f "${vcf}.tbi" || -f "${vcf}.csi" ]] \
-            || die "VCF index not found: ${vcf}.tbi  ->  tabix -p vcf ${vcf}"
+            || die "VCF index not found: ${vcf}.tbi"
     done
     [[ ${#KNOWN_SITES_LIST[@]} -gt 0 ]] && DO_BQSR=true
 
@@ -292,32 +287,27 @@ init_modules() {
             if [[ -f "$_init" ]]; then
                 # shellcheck source=/dev/null
                 source "$_init"
-                found=true
-                break
+                found=true; break
             fi
         done
-        $found || die "LMOD init script not found; cannot load modules."
+        $found || die "LMOD init script not found."
     fi
     log "Module system ready"
 }
 
 # activate_tools TOOLSET
 #
-# Loads a named group of compatible modules after purging the current environment.
-# All module output (including the picard "To execute picard run: ..." message
-# and similar noise) is redirected to the log file so only pipeline messages
-# appear on screen.
+# Loads a named group of modules after purging the current environment.
+# All module output (including picard's "To execute picard run: ..." banner)
+# is redirected to the log file.
 #
-# CRITICAL: The LMOD module system silently resets shell options during module
-# loading (the lmod lua implementation uses 'eval' which can clear 'set -e' and
-# 'set -o pipefail').  We ALWAYS call 'set -euo pipefail' at the end of this
-# function to restore the required shell options.  This is also why the
-# checkpoint files from failed steps were incorrectly marked as done in v1.0.0.
+# CRITICAL: LMOD silently resets 'set -e' / 'set -o pipefail' via eval.
+# We always restore these options at the end of this function.
 activate_tools() {
     local toolset="$1"
     {
         module purge 2>/dev/null || true
-        # shellcheck disable=SC2086  # BASE_MODULES is intentionally word-split
+        # shellcheck disable=SC2086
         [[ -n "$BASE_MODULES" ]] && module load $BASE_MODULES
         case "$toolset" in
             bwa)      module load "$MOD_BWA"      "$MOD_SAMTOOLS" ;;
@@ -331,11 +321,24 @@ activate_tools() {
             *)        echo "activate_tools: unknown toolset '${toolset}'" >&2; exit 1 ;;
         esac
     } >> "${LOGFILE:-/dev/null}" 2>&1
-    # Restore shell options -- module loading may have altered them.
+    # Restore shell options -- LMOD may have reset them during module loading.
     set -euo pipefail
 }
 
-# Probe all tool groups before processing begins to surface load errors early.
+# load_r_module
+#   Loads the R module ON TOP of the currently active environment (no purge).
+#   Returns 0 on success, 1 if MOD_R is empty or the module fails to load.
+load_r_module() {
+    [[ -z "$MOD_R" ]] && return 1
+    { module load "$MOD_R"; } >> "${LOGFILE:-/dev/null}" 2>&1 || {
+        warn "Could not load R module '${MOD_R}'; PDF histogram will be skipped"
+        set -euo pipefail
+        return 1
+    }
+    set -euo pipefail
+    return 0
+}
+
 probe_modules() {
     log "Probing module groups..."
     log "  Selected versions:"
@@ -347,6 +350,7 @@ probe_modules() {
     log "    fgbio    : ${MOD_FGBIO}"
     log "    GATK     : ${MOD_GATK}"
     log "    MultiQC  : ${MOD_MULTIQC}"
+    log "    R        : ${MOD_R:-[not configured]}"
 
     local failed=0
     for toolset in bwa fastqc cutadapt picard fgbio gatk multiqc; do
@@ -357,10 +361,19 @@ probe_modules() {
             (( failed++ )) || true
         fi
     done
-    # Leave environment clean after probing
+
+    if [[ -n "$MOD_R" ]]; then
+        activate_tools picard  # load a base environment first
+        if load_r_module; then
+            log "  [OK] R"
+        else
+            warn "  [WARN] R module not available; InsertSizeMetrics PDF will be skipped"
+        fi
+    fi
+
     { module purge 2>/dev/null || true; } >> "${LOGFILE:-/dev/null}" 2>&1
     set -euo pipefail
-    [[ $failed -gt 0 ]] && die "${failed} module group(s) failed to load. Check --mod-* overrides."
+    [[ $failed -gt 0 ]] && die "${failed} module group(s) failed. Check --mod-* overrides."
     log "Module probe passed"
 }
 
@@ -368,19 +381,15 @@ probe_modules() {
 # CHECKPOINT SYSTEM
 # ==============================================================================
 ckpt_done() {
-    # Returns 0 (true) if checkpoint exists AND --force is NOT set
     [[ "$FORCE" == true ]] && return 1
     [[ -f "${CHECKPOINT_BASE}/${1}/${2}.done" ]]
 }
-
 ckpt_mark() {
     mkdir -p "${CHECKPOINT_BASE}/${1}"
     touch "${CHECKPOINT_BASE}/${1}/${2}.done"
     log "  [DONE] checkpoint: ${2}"
 }
-
 ckpt_clear() {
-    # Explicitly remove a stale checkpoint so a failed step is always re-run
     rm -f "${CHECKPOINT_BASE}/${1}/${2}.done"
 }
 
@@ -395,14 +404,14 @@ check_disk_space() {
     avail_gb=$(( avail_kb / 1048576 ))
     mount_point=$(df --output=target "$target_dir" 2>/dev/null | tail -1 | tr -d ' ') || mount_point="?"
     if [[ $avail_gb -lt $required_gb ]]; then
-        warn "LOW DISK SPACE on ${mount_point}: ${avail_gb} GB available, >=${required_gb} GB recommended -- monitor during run"
+        warn "LOW DISK SPACE on ${mount_point}: ${avail_gb} GB available (>=${required_gb} GB recommended)"
     else
         log "Disk space OK: ${avail_gb} GB available on ${mount_point}"
     fi
 }
 
 # ==============================================================================
-# INTERVAL LIST PREPARATION  (once per pipeline run)
+# INTERVAL LIST PREPARATION
 # ==============================================================================
 prepare_interval_lists() {
     local scratch="${OUTPUT_DIR}/tmp/intervals"
@@ -418,23 +427,19 @@ prepare_interval_lists() {
     activate_tools picard
     log "Converting BED -> Picard interval lists..."
 
-    local -A BEDS=(  [target]="$TARGET_BED"            [bait]="$BAIT_BED" )
-    local -A ILISTS=([target]="$TARGET_INTERVAL_LIST"  [bait]="$BAIT_INTERVAL_LIST" )
+    local -A BEDS=(  [target]="$TARGET_BED"           [bait]="$BAIT_BED" )
+    local -A ILISTS=([target]="$TARGET_INTERVAL_LIST" [bait]="$BAIT_INTERVAL_LIST" )
 
     for key in target bait; do
         local bed="${BEDS[$key]}" ilist="${ILISTS[$key]}" clean_bed="${scratch}/${key}_clean.bed"
-        # Strip Windows \r, browser/track header lines, and blank lines
         tr -d '\r' < "$bed" \
             | grep -v -E '^[[:space:]]*(browser|track)[[:space:]]' \
             | grep -v '^[[:space:]]*$' \
             > "$clean_bed"
-
         run_tool "BedToIntervalList (${key})" \
             java -Xmx4g -jar "${EBROOTPICARD}/picard.jar" BedToIntervalList \
-                I="$clean_bed" \
-                O="$ilist" \
-                SD="$REFERENCE_DICT"
-
+                I="$clean_bed" O="$ilist" SD="$REFERENCE_DICT"
+        check_output "$ilist" "interval list (${key})"
         log "  ${key}: ${ilist}"
     done
 }
@@ -449,21 +454,16 @@ find_fastqs() {
     local sample="$1"
     mapfile -t R1_FILES < <(
         find "$INPUT_DIR" -maxdepth 1 -type f -name "*.fastq.gz" \
-        | grep -F "_${sample}_" \
-        | grep -E '_R1\.fastq\.gz$' \
-        | sort
+        | grep -F "_${sample}_" | grep -E '_R1\.fastq\.gz$' | sort
     )
     mapfile -t R2_FILES < <(
         find "$INPUT_DIR" -maxdepth 1 -type f -name "*.fastq.gz" \
-        | grep -F "_${sample}_" \
-        | grep -E '_R2\.fastq\.gz$' \
-        | sort
+        | grep -F "_${sample}_" | grep -E '_R2\.fastq\.gz$' | sort
     )
     [[ ${#R1_FILES[@]} -gt 0 ]] \
-        || die "[${sample}] No R1 FASTQ files found in ${INPUT_DIR} matching *_${sample}_*_R1.fastq.gz"
+        || die "[${sample}] No R1 FASTQ files found matching *_${sample}_*_R1.fastq.gz in ${INPUT_DIR}"
     [[ ${#R1_FILES[@]} -eq ${#R2_FILES[@]} ]] \
         || die "[${sample}] R1/R2 count mismatch: ${#R1_FILES[@]} R1 vs ${#R2_FILES[@]} R2"
-
     log "[${sample}] Found ${#R1_FILES[@]} lane(s):"
     for i in "${!R1_FILES[@]}"; do
         log "  R1: $(basename "${R1_FILES[$i]}")"
@@ -483,26 +483,31 @@ process_sample() {
     mkdir -p "$TMP" "$QC"
     step "SAMPLE: ${SAMPLE}"
 
-    # File path shortcuts
-    local MERGED_R1="${TMP}/merged_R1.fastq.gz"
-    local MERGED_R2="${TMP}/merged_R2.fastq.gz"
-    local TRIMMED_R1="${TMP}/trimmed_R1.fastq.gz"
-    local TRIMMED_R2="${TMP}/trimmed_R2.fastq.gz"
+    # -- File paths -------------------------------------------------------------
+    # FASTQ files use the sample name prefix so that FastQC output files
+    # are distinguishable across samples in the MultiQC report.
+    local MERGED_R1="${TMP}/${SAMPLE}_R1.fastq.gz"
+    local MERGED_R2="${TMP}/${SAMPLE}_R2.fastq.gz"
+    local TRIMMED_R1="${TMP}/${SAMPLE}_trimmed_R1.fastq.gz"
+    local TRIMMED_R2="${TMP}/${SAMPLE}_trimmed_R2.fastq.gz"
     local UBAM="${TMP}/unaligned.bam"
     local UBAM_UMI="${TMP}/unaligned_umi.bam"
-    local INTERLEAVED="${TMP}/interleaved.fastq.gz"
+    # Non-interleaved FASTQs for bwa (avoids bwa -p interleaved edge cases)
+    local ALIGN_R1="${TMP}/${SAMPLE}_align_R1.fastq.gz"
+    local ALIGN_R2="${TMP}/${SAMPLE}_align_R2.fastq.gz"
     local ALIGNED_BAM="${TMP}/aligned.bam"
     local MERGED_BAM="${TMP}/merged.bam"
     local RECAL_BAM="${TMP}/recalibrated.bam"
     local PRE_CONS_BAM="$MERGED_BAM"
     local GROUPED_BAM="${TMP}/grouped.bam"
     local CONS_UBAM="${TMP}/consensus_unaligned.bam"
-    local CONS_INTERLEAVED="${TMP}/consensus_interleaved.fastq.gz"
+    local CONS_R1="${TMP}/${SAMPLE}_consensus_R1.fastq.gz"
+    local CONS_R2="${TMP}/${SAMPLE}_consensus_R2.fastq.gz"
     local CONS_ALIGNED="${TMP}/consensus_aligned.bam"
     local CONS_MERGED="${TMP}/consensus_merged.bam"
 
     # --------------------------------------------------------------------------
-    # STEP 01 -- Discover and merge FASTQ lanes
+    # STEP 01 -- Merge FASTQ lanes
     # --------------------------------------------------------------------------
     step "[${SAMPLE}] Step 01 -- Merge FASTQ lanes"
     if ckpt_done "$SAMPLE" "01_merge_fastqs"; then
@@ -536,10 +541,6 @@ process_sample() {
 
     # --------------------------------------------------------------------------
     # STEP 03 -- Cutadapt
-    # Removes Illumina TruSeq / xGen UMI adapter sequences from 3' ends.
-    # The UMI is in the read name (not the read sequence) so no UMI-aware
-    # trimming is needed here -- pure adapter removal only.
-    # Text summary goes to log file; JSON QC report goes to QC folder for MultiQC.
     # --------------------------------------------------------------------------
     step "[${SAMPLE}] Step 03 -- Cutadapt"
     if ckpt_done "$SAMPLE" "03_cutadapt"; then
@@ -551,15 +552,14 @@ process_sample() {
         log "  Quality cutoff: ${CUTADAPT_QUALITY}  |  Min length: ${CUTADAPT_MIN_LENGTH}"
         run_tool "cutadapt" \
             cutadapt \
-                -a "${ADAPTER_R1}" \
-                -A "${ADAPTER_R2}" \
+                -a "${ADAPTER_R1}" -A "${ADAPTER_R2}" \
                 --quality-cutoff "${CUTADAPT_QUALITY}" \
                 --minimum-length "${CUTADAPT_MIN_LENGTH}" \
                 --cores          "${THREADS}" \
                 --json           "${QC}/${SAMPLE}.cutadapt.json" \
-                -o               "${TRIMMED_R1}" \
-                -p               "${TRIMMED_R2}" \
-                "${MERGED_R1}"   "${MERGED_R2}"
+                -o "${TRIMMED_R1}" -p "${TRIMMED_R2}" \
+                "${MERGED_R1}"    "${MERGED_R2}"
+        check_output "$TRIMMED_R1" "trimmed R1"
         ckpt_mark "$SAMPLE" "03_cutadapt"
     fi
 
@@ -578,6 +578,12 @@ process_sample() {
 
     # --------------------------------------------------------------------------
     # STEP 05 -- picard FastqToSam -> unaligned BAM
+    #
+    # FIX v1.2: READ_GROUP_NAME is now set to "${SAMPLE}" (not the default "A").
+    # This ensures the unaligned BAM's @RG header ID matches the RG ID that bwa
+    # will embed in aligned reads (-R flag). Without this, MergeBamAlignment
+    # keeps only the unmapped BAM's @RG header (ID=A) while aligned reads carry
+    # RG:Z:SAMPLE, causing a READ_GROUP_NOT_FOUND error in downstream tools.
     # --------------------------------------------------------------------------
     step "[${SAMPLE}] Step 05 -- picard FastqToSam"
     if ckpt_done "$SAMPLE" "05_fastq_to_ubam"; then
@@ -586,23 +592,21 @@ process_sample() {
         activate_tools picard
         run_tool "FastqToSam" \
             java -Xmx"${JAVA_MEM}" -jar "${EBROOTPICARD}/picard.jar" FastqToSam \
-                F1="${TRIMMED_R1}" \
-                F2="${TRIMMED_R2}" \
+                F1="${TRIMMED_R1}" F2="${TRIMMED_R2}" \
                 O="${UBAM}" \
                 SM="${SAMPLE}" \
                 LB="lib_${SAMPLE}" \
                 PU="unit_${SAMPLE}" \
                 PL=ILLUMINA \
+                READ_GROUP_NAME="${SAMPLE}" \
                 SORT_ORDER=queryname \
                 TMP_DIR="${TMP}"
+        check_output "$UBAM" "unaligned BAM"
         ckpt_mark "$SAMPLE" "05_fastq_to_ubam"
     fi
 
     # --------------------------------------------------------------------------
     # STEP 06 -- fgbio CopyUmiFromReadName -> RX tag
-    # The Twist 5 bp UMI was embedded in the read name by bcl2fastq as the last
-    # colon-separated field (e.g. :ATCTC+CGTGT). CopyUmiFromReadName moves this
-    # to the BAM RX tag (converting + to -) for GroupReadsByUmi.
     # --------------------------------------------------------------------------
     step "[${SAMPLE}] Step 06 -- fgbio CopyUmiFromReadName"
     if ckpt_done "$SAMPLE" "06_copy_umi"; then
@@ -610,30 +614,32 @@ process_sample() {
     else
         activate_tools fgbio
         run_tool "CopyUmiFromReadName" \
-            fgbio \
-                --tmp-dir="${TMP}" \
-                --compression=1 \
+            fgbio --tmp-dir="${TMP}" --compression=1 \
                 CopyUmiFromReadName \
-                --input="${UBAM}" \
-                --output="${UBAM_UMI}"
+                --input="${UBAM}" --output="${UBAM_UMI}"
+        check_output "$UBAM_UMI" "UMI-tagged unaligned BAM"
 
-        # Sanity check: verify RX tags were written
+        # Verify RX tags were written
         activate_tools samtools
         local first_rx
         first_rx=$(samtools view "${UBAM_UMI}" | head -1 | grep -o 'RX:Z:[^[:space:]]*' || true)
         if [[ -z "$first_rx" ]]; then
-            die "[${SAMPLE}] CopyUmiFromReadName produced no RX tags.
-            Verify that FASTQ read names end with ':UMI1+UMI2' (e.g. ':ATCTC+CGTGT').
-            First read name: $(samtools view "${UBAM}" | head -1 | awk '{print $1}')"
+            die "[${SAMPLE}] No RX tags found. Check that read names end with ':UMI1+UMI2'."
         fi
         log "[${SAMPLE}] RX tag verified: ${first_rx}"
         ckpt_mark "$SAMPLE" "06_copy_umi"
     fi
 
     # --------------------------------------------------------------------------
-    # STEP 07 -- picard SamToFastq -> interleaved FASTQ
+    # STEP 07 -- picard SamToFastq -> R1 + R2 (non-interleaved)
+    #
+    # FIX v1.2: Previously used INTERLEAVE=true and passed a single interleaved
+    # FASTQ to bwa mem -p. In bwa 0.7.17 the -p parser occasionally emits SAM
+    # records with zero CIGAR operations for supplementary alignments at certain
+    # read positions, causing htslib/samtools to abort ("No CIGAR operations").
+    # Switching to non-interleaved output + standard paired bwa mem is robust.
     # --------------------------------------------------------------------------
-    step "[${SAMPLE}] Step 07 -- picard SamToFastq (interleaved)"
+    step "[${SAMPLE}] Step 07 -- picard SamToFastq (R1 + R2)"
     if ckpt_done "$SAMPLE" "07_ubam_to_fastq"; then
         log "Step 07 already done, skipping"
     else
@@ -641,27 +647,19 @@ process_sample() {
         run_tool "SamToFastq" \
             java -Xmx"${JAVA_MEM}" -jar "${EBROOTPICARD}/picard.jar" SamToFastq \
                 I="${UBAM_UMI}" \
-                F="${INTERLEAVED}" \
-                INTERLEAVE=true \
+                F="${ALIGN_R1}" \
+                F2="${ALIGN_R2}" \
                 INCLUDE_NON_PF_READS=true \
                 TMP_DIR="${TMP}"
+        check_output "$ALIGN_R1" "R1 FASTQ for alignment"
         ckpt_mark "$SAMPLE" "07_ubam_to_fastq"
     fi
 
     # --------------------------------------------------------------------------
-    # STEP 08 -- bwa mem -p -Y + samtools sort
+    # STEP 08 -- bwa mem (paired, non-interleaved) + samtools sort
     #
-    # -p : paired/interleaved mode to consume the interleaved FASTQ from step 07
-    # -Y : use soft clipping for supplementary alignments  (IMPORTANT)
-    #      Without -Y, bwa hard-clips supplementary reads in the SAM output,
-    #      producing records where the stored SEQ length differs from QUAL length.
-    #      htslib raises "[E::sam_parse1] SEQ and QUAL are of different length"
-    #      and samtools sort aborts.  -Y prevents this and is also required for
-    #      correct behaviour with picard MergeBamAlignment downstream.
-    #
-    # stdout of bwa pipes to samtools; both stderrs append to the log file.
-    # With set -o pipefail (restored by activate_tools) a failure in either
-    # command causes the whole expression to return non-zero.
+    # -Y  : soft-clip supplementary alignments (required for MergeBamAlignment)
+    # No -p: standard paired mode avoids the interleaved-parser CIGAR bug
     # --------------------------------------------------------------------------
     step "[${SAMPLE}] Step 08 -- bwa mem + samtools sort"
     if ckpt_done "$SAMPLE" "08_align"; then
@@ -670,14 +668,14 @@ process_sample() {
         ckpt_clear "$SAMPLE" "08_align"
         activate_tools bwa
         local rg="@RG\tID:${SAMPLE}\tSM:${SAMPLE}\tLB:lib_${SAMPLE}\tPL:ILLUMINA\tPU:unit_${SAMPLE}"
-        log "[${SAMPLE}] Aligning (bwa mem -p -Y -t ${THREADS})..."
+        log "[${SAMPLE}] Aligning (bwa mem -Y -t ${THREADS})..."
         bwa mem \
             -Y \
-            -p \
             -t "${THREADS}" \
             -R "${rg}" \
             "${REFERENCE}" \
-            "${INTERLEAVED}" \
+            "${ALIGN_R1}" \
+            "${ALIGN_R2}" \
             2>> "${LOGFILE}" \
         | samtools sort \
             -@ "${SORT_THREADS}" \
@@ -686,7 +684,7 @@ process_sample() {
             - \
             2>> "${LOGFILE}" \
         || die "[${SAMPLE}] bwa mem | samtools sort failed -- see log: ${LOGFILE}"
-
+        check_output "$ALIGNED_BAM" "aligned BAM"
         run_tool "samtools index (aligned)" \
             samtools index "${ALIGNED_BAM}"
         ckpt_mark "$SAMPLE" "08_align"
@@ -715,11 +713,12 @@ process_sample() {
                 SO=coordinate \
                 ALIGNER_PROPER_PAIR_FLAGS=false \
                 TMP_DIR="${TMP}"
+        check_output "$MERGED_BAM" "merged BAM"
         ckpt_mark "$SAMPLE" "09_merge_bam"
     fi
 
     # --------------------------------------------------------------------------
-    # STEP 10 -- GATK BQSR [optional; enabled when --known-sites is provided]
+    # STEP 10 -- GATK BQSR [optional]
     # --------------------------------------------------------------------------
     if [[ "$DO_BQSR" == true ]]; then
         step "[${SAMPLE}] Step 10 -- GATK BQSR"
@@ -731,24 +730,18 @@ process_sample() {
             activate_tools gatk
             local RECAL_TABLE="${TMP}/bqsr_recal.table"
             local -a ks_args=()
-            for vcf in "${KNOWN_SITES_LIST[@]}"; do
-                ks_args+=("--known-sites" "$vcf")
-            done
+            for vcf in "${KNOWN_SITES_LIST[@]}"; do ks_args+=("--known-sites" "$vcf"); done
             run_tool "BaseRecalibrator" \
                 gatk BaseRecalibrator \
-                    -I "${MERGED_BAM}" \
-                    -R "${REFERENCE}" \
-                    -O "${RECAL_TABLE}" \
+                    -I "${MERGED_BAM}" -R "${REFERENCE}" -O "${RECAL_TABLE}" \
                     "${ks_args[@]}"
             run_tool "ApplyBQSR" \
                 gatk ApplyBQSR \
-                    -I "${MERGED_BAM}" \
-                    -R "${REFERENCE}" \
-                    --bqsr-recal-file "${RECAL_TABLE}" \
-                    -O "${RECAL_BAM}"
+                    -I "${MERGED_BAM}" -R "${REFERENCE}" \
+                    --bqsr-recal-file "${RECAL_TABLE}" -O "${RECAL_BAM}"
+            check_output "$RECAL_BAM" "recalibrated BAM"
             activate_tools samtools
-            run_tool "samtools index (recal)" \
-                samtools index "${RECAL_BAM}"
+            run_tool "samtools index (recal)" samtools index "${RECAL_BAM}"
             PRE_CONS_BAM="$RECAL_BAM"
             ckpt_mark "$SAMPLE" "10_bqsr"
         fi
@@ -776,14 +769,21 @@ process_sample() {
                 PER_TARGET_COVERAGE="${QC}/${SAMPLE}.per_target_coverage_pre.txt" \
                 VALIDATION_STRINGENCY=SILENT \
                 TMP_DIR="${TMP}"
+        check_output "${QC}/${SAMPLE}.hs_metrics_pre.txt" "pre-consensus HsMetrics"
         ckpt_mark "$SAMPLE" "11_hs_metrics_pre"
     fi
 
     # --------------------------------------------------------------------------
-    # STEP 12 -- picard AlignmentSummaryMetrics + InsertSizeMetrics
-    # InsertSizeMetrics requires R to generate the PDF histogram.  R is treated
-    # as optional: the metrics .txt file is still written and MultiQC parses it.
-    # A failure of only the R step does NOT fail the checkpoint.
+    # STEP 12 -- picard CollectAlignmentSummaryMetrics + CollectInsertSizeMetrics
+    #
+    # FIX v1.2: Added VALIDATION_STRINGENCY=LENIENT to CollectAlignmentSummary-
+    # Metrics. The READ_GROUP_NOT_FOUND error from v1.1 is now prevented by the
+    # READ_GROUP_NAME fix in step 05, but LENIENT is kept as a safety net.
+    #
+    # CollectInsertSizeMetrics: the R module is loaded on top of the picard
+    # environment (without purging) to enable PDF histogram generation.
+    # The step succeeds even if R is unavailable; the .txt file is written
+    # regardless and is sufficient for MultiQC.
     # --------------------------------------------------------------------------
     step "[${SAMPLE}] Step 12 -- picard AlignmentSummary + InsertSize metrics"
     if ckpt_done "$SAMPLE" "12_aln_metrics"; then
@@ -791,17 +791,22 @@ process_sample() {
     else
         ckpt_clear "$SAMPLE" "12_aln_metrics"
         activate_tools picard
-
         run_tool "CollectAlignmentSummaryMetrics" \
             java -Xmx"${JAVA_MEM}" -jar "${EBROOTPICARD}/picard.jar" \
                 CollectAlignmentSummaryMetrics \
                 I="${PRE_CONS_BAM}" \
                 O="${QC}/${SAMPLE}.alignment_summary_metrics.txt" \
                 R="${REFERENCE}" \
+                VALIDATION_STRINGENCY=LENIENT \
                 TMP_DIR="${TMP}"
+        check_output "${QC}/${SAMPLE}.alignment_summary_metrics.txt" \
+            "AlignmentSummaryMetrics"
 
-        # CollectInsertSizeMetrics: non-fatal if R is unavailable
-        log "  -> CollectInsertSizeMetrics (R histogram is optional)"
+        # Load R for the histogram PDF (optional; metrics .txt is written regardless)
+        local r_available=false
+        load_r_module && r_available=true
+
+        log "  -> CollectInsertSizeMetrics (R available: ${r_available})"
         if java -Xmx"${JAVA_MEM}" -jar "${EBROOTPICARD}/picard.jar" \
                 CollectInsertSizeMetrics \
                 I="${PRE_CONS_BAM}" \
@@ -811,7 +816,7 @@ process_sample() {
                 >> "${LOGFILE}" 2>&1; then
             log "  [OK] CollectInsertSizeMetrics"
         else
-            warn "[${SAMPLE}] CollectInsertSizeMetrics exited non-zero (R likely unavailable; PDF histogram not generated). The .txt metrics file may still be present."
+            warn "[${SAMPLE}] CollectInsertSizeMetrics non-zero exit (R unavailable or too few reads for histogram). The .txt metrics file may still be present."
         fi
 
         ckpt_mark "$SAMPLE" "12_aln_metrics"
@@ -819,8 +824,6 @@ process_sample() {
 
     # --------------------------------------------------------------------------
     # STEP 13 -- fgbio GroupReadsByUmi (paired strategy)
-    # strategy=paired is required for CallDuplexConsensusReads (Twist step 7).
-    # --raw-tag=RX uses the tag populated by CopyUmiFromReadName in step 06.
     # --------------------------------------------------------------------------
     step "[${SAMPLE}] Step 13 -- fgbio GroupReadsByUmi"
     if ckpt_done "$SAMPLE" "13_group_umi"; then
@@ -829,9 +832,7 @@ process_sample() {
         ckpt_clear "$SAMPLE" "13_group_umi"
         activate_tools fgbio
         run_tool "GroupReadsByUmi" \
-            fgbio \
-                --tmp-dir="${TMP}" \
-                --compression=1 \
+            fgbio --tmp-dir="${TMP}" --compression=1 \
                 GroupReadsByUmi \
                 --strategy=paired \
                 --input="${PRE_CONS_BAM}" \
@@ -840,16 +841,20 @@ process_sample() {
                 --min-map-q="${GROUP_MIN_MAPQ}" \
                 --edits="${GROUP_EDITS}" \
                 --family-size-histogram="${QC}/${SAMPLE}.family_size_histogram.txt"
+        check_output "$GROUPED_BAM" "grouped BAM"
         ckpt_mark "$SAMPLE" "13_group_umi"
     fi
 
     # --------------------------------------------------------------------------
-    # STEP 14 -- fgbio CallDuplexConsensusReads (Twist step 8)
-    # --min-reads takes multiple space-separated integers ("2 1 1"):
-    #   2 = minimum total reads to form a consensus
-    #   1 = minimum reads from plus strand
-    #   1 = minimum reads from minus strand
-    # Word-splitting of MIN_READS is intentional; shellcheck disable is correct.
+    # STEP 14 -- fgbio CallDuplexConsensusReads
+    #
+    # FIX v1.2: IFS=$'\n\t' (set at the top of the script) prevents space-
+    # based word splitting. So passing --min-reads ${MIN_READS} passes the
+    # whole string "2 1 1" as ONE argument, and fgbio cannot parse it as int.
+    #
+    # Fix: read MIN_READS into an array with explicit IFS=' ', then build a
+    # --min-reads flag array. Each element is passed as a separate argument
+    # via "${min_reads_args[@]}" regardless of IFS.
     # --------------------------------------------------------------------------
     step "[${SAMPLE}] Step 14 -- fgbio CallDuplexConsensusReads"
     if ckpt_done "$SAMPLE" "14_call_consensus"; then
@@ -857,26 +862,33 @@ process_sample() {
     else
         ckpt_clear "$SAMPLE" "14_call_consensus"
         activate_tools fgbio
-        log "  min-reads: ${MIN_READS}  |  error-rate-pre: ${ERROR_RATE_PRE_UMI}  |  error-rate-post: ${ERROR_RATE_POST_UMI}"
-        # shellcheck disable=SC2086
+
+        # Build --min-reads args array using explicit IFS=' ' to split the string
+        local -a min_reads_args=()
+        local _mr
+        IFS=' ' read -ra _mr_vals <<< "$MIN_READS"
+        for _mr in "${_mr_vals[@]}"; do
+            min_reads_args+=(--min-reads "$_mr")
+        done
+
+        log "  min-reads args: ${min_reads_args[*]}  |  error-rate-pre: ${ERROR_RATE_PRE_UMI}  |  error-rate-post: ${ERROR_RATE_POST_UMI}"
         run_tool "CallDuplexConsensusReads" \
-            fgbio \
-                --tmp-dir="${TMP}" \
-                --compression=1 \
+            fgbio --tmp-dir="${TMP}" --compression=1 \
                 CallDuplexConsensusReads \
                 --input="${GROUPED_BAM}" \
                 --output="${CONS_UBAM}" \
                 --error-rate-pre-umi="${ERROR_RATE_PRE_UMI}" \
                 --error-rate-post-umi="${ERROR_RATE_POST_UMI}" \
                 --min-input-base-quality="${MIN_BASE_QUALITY}" \
-                --min-reads ${MIN_READS}
+                "${min_reads_args[@]}"
+        check_output "$CONS_UBAM" "consensus unaligned BAM"
         ckpt_mark "$SAMPLE" "14_call_consensus"
     fi
 
     # --------------------------------------------------------------------------
-    # STEP 15 -- picard SamToFastq (consensus, interleaved)
+    # STEP 15 -- picard SamToFastq (consensus, R1 + R2, non-interleaved)
     # --------------------------------------------------------------------------
-    step "[${SAMPLE}] Step 15 -- picard SamToFastq (consensus)"
+    step "[${SAMPLE}] Step 15 -- picard SamToFastq (consensus R1 + R2)"
     if ckpt_done "$SAMPLE" "15_consensus_to_fastq"; then
         log "Step 15 already done, skipping"
     else
@@ -885,15 +897,16 @@ process_sample() {
         run_tool "SamToFastq (consensus)" \
             java -Xmx"${JAVA_MEM}" -jar "${EBROOTPICARD}/picard.jar" SamToFastq \
                 I="${CONS_UBAM}" \
-                F="${CONS_INTERLEAVED}" \
-                INTERLEAVE=true \
+                F="${CONS_R1}" \
+                F2="${CONS_R2}" \
                 INCLUDE_NON_PF_READS=true \
                 TMP_DIR="${TMP}"
+        check_output "$CONS_R1" "consensus R1 FASTQ"
         ckpt_mark "$SAMPLE" "15_consensus_to_fastq"
     fi
 
     # --------------------------------------------------------------------------
-    # STEP 16 -- bwa mem -p -Y + samtools sort (consensus re-alignment)
+    # STEP 16 -- bwa mem (consensus, paired non-interleaved) + samtools sort
     # --------------------------------------------------------------------------
     step "[${SAMPLE}] Step 16 -- bwa mem (consensus) + samtools sort"
     if ckpt_done "$SAMPLE" "16_align_consensus"; then
@@ -901,13 +914,13 @@ process_sample() {
     else
         ckpt_clear "$SAMPLE" "16_align_consensus"
         activate_tools bwa
-        log "[${SAMPLE}] Aligning consensus reads (bwa mem -p -Y -t ${THREADS})..."
+        log "[${SAMPLE}] Aligning consensus reads (bwa mem -Y -t ${THREADS})..."
         bwa mem \
             -Y \
-            -p \
             -t "${THREADS}" \
             "${REFERENCE}" \
-            "${CONS_INTERLEAVED}" \
+            "${CONS_R1}" \
+            "${CONS_R2}" \
             2>> "${LOGFILE}" \
         | samtools sort \
             -@ "${SORT_THREADS}" \
@@ -916,7 +929,7 @@ process_sample() {
             - \
             2>> "${LOGFILE}" \
         || die "[${SAMPLE}] bwa mem (consensus) | samtools sort failed -- see log: ${LOGFILE}"
-
+        check_output "$CONS_ALIGNED" "consensus aligned BAM"
         run_tool "samtools index (consensus aligned)" \
             samtools index "${CONS_ALIGNED}"
         ckpt_mark "$SAMPLE" "16_align_consensus"
@@ -924,7 +937,7 @@ process_sample() {
 
     # --------------------------------------------------------------------------
     # STEP 17 -- picard MergeBamAlignment (consensus)
-    # Retains all fgbio duplex consensus tags via ATTRIBUTES_TO_RETAIN.
+    # Retains fgbio duplex consensus tags via ATTRIBUTES_TO_RETAIN.
     # --------------------------------------------------------------------------
     step "[${SAMPLE}] Step 17 -- picard MergeBamAlignment (consensus)"
     if ckpt_done "$SAMPLE" "17_merge_consensus"; then
@@ -946,18 +959,15 @@ process_sample() {
                 SORT_ORDER=coordinate \
                 ALIGNER_PROPER_PAIR_FLAGS=false \
                 ATTRIBUTES_TO_RETAIN=X0 \
-                ATTRIBUTES_TO_RETAIN=ZS \
-                ATTRIBUTES_TO_RETAIN=ZI \
-                ATTRIBUTES_TO_RETAIN=ZM \
-                ATTRIBUTES_TO_RETAIN=ZC \
+                ATTRIBUTES_TO_RETAIN=ZS ATTRIBUTES_TO_RETAIN=ZI \
+                ATTRIBUTES_TO_RETAIN=ZM ATTRIBUTES_TO_RETAIN=ZC \
                 ATTRIBUTES_TO_RETAIN=ZN \
-                ATTRIBUTES_TO_RETAIN=ad \
-                ATTRIBUTES_TO_RETAIN=bd \
+                ATTRIBUTES_TO_RETAIN=ad ATTRIBUTES_TO_RETAIN=bd \
                 ATTRIBUTES_TO_RETAIN=cd \
-                ATTRIBUTES_TO_RETAIN=ae \
-                ATTRIBUTES_TO_RETAIN=be \
+                ATTRIBUTES_TO_RETAIN=ae ATTRIBUTES_TO_RETAIN=be \
                 ATTRIBUTES_TO_RETAIN=ce \
                 TMP_DIR="${TMP}"
+        check_output "$CONS_MERGED" "consensus merged BAM"
         ckpt_mark "$SAMPLE" "17_merge_consensus"
     fi
 
@@ -981,6 +991,7 @@ process_sample() {
                 RGPU=NA \
                 CREATE_INDEX=true \
                 TMP_DIR="${TMP}"
+        check_output "$FINAL_BAM" "final BAM"
         ckpt_mark "$SAMPLE" "18_read_groups"
     fi
 
@@ -1003,6 +1014,7 @@ process_sample() {
                 PER_TARGET_COVERAGE="${QC}/${SAMPLE}.per_target_coverage_post.txt" \
                 VALIDATION_STRINGENCY=SILENT \
                 TMP_DIR="${TMP}"
+        check_output "${QC}/${SAMPLE}.hs_metrics_post.txt" "post-consensus HsMetrics"
         ckpt_mark "$SAMPLE" "19_hs_metrics_post"
     fi
 
@@ -1015,7 +1027,6 @@ process_sample() {
     else
         ckpt_clear "$SAMPLE" "20_flagstat"
         activate_tools samtools
-        # Use bash -c so the output redirection (>) is inside the run_tool subprocess
         run_tool "samtools flagstat" \
             bash -c "samtools flagstat '${FINAL_BAM}' > '${QC}/${SAMPLE}.flagstat.txt'"
         run_tool "samtools idxstats" \
@@ -1069,6 +1080,7 @@ main() {
     log "  Module fgbio   : ${MOD_FGBIO}"
     log "  Module GATK    : ${MOD_GATK}"
     log "  Module MultiQC : ${MOD_MULTIQC}"
+    log "  Module R       : ${MOD_R:-[not configured]}"
     log "====================="
 
     validate_inputs
@@ -1088,9 +1100,9 @@ main() {
     log "Samples to process (${#SAMPLES[@]}):"
     for s in "${SAMPLES[@]}"; do log "  - ${s}"; done
 
-    # Process each sample in an isolated subshell so that a failure in one
-    # sample does not abort the remaining samples.
-    # NOTE for future parallelisation: replace the for-loop body with
+    # Process each sample in an isolated subshell so a failure in one sample
+    # does not abort the remaining samples.
+    # For future parallelisation replace this loop body with:
     #   printf '%s\n' "${SAMPLES[@]}" | xargs -P "${PARALLEL:-1}" -I{} bash -c 'process_sample "$@"' _ {}
     local -a FAILED_SAMPLES=()
     for SAMPLE in "${SAMPLES[@]}"; do
