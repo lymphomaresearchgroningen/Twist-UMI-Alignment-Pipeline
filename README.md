@@ -33,28 +33,6 @@ For each sample, the pipeline performs the following high-level workflow:
 
 The script is built to be restarted safely using checkpoints, and can resume incomplete runs without recomputing completed steps unless `--force` is used.
 
----
-
-## Versions
-
-Current script version: **v2.0.2**
-
-### Notable changes in v2.0.2
-
-* Configuration is now logged **after** input validation, so derived flags such as BQSR and shared VCF lists are shown correctly.
-* GATK `--verbosity` is applied at the tool level where required.
-* In `dedup` mode, `picard MarkDuplicates` now uses `REMOVE_DUPLICATES=true`, so duplicates are physically removed from the final BAM.
-
-### Preserved changes from v2.0.1 and v2.0.0
-
-* `--mode consensus|dedup`
-* optional `fgbio ErrorRateByReadPosition`
-* optional BQSR with known-sites VCFs
-* VCF sharing between BQSR and error-rate analysis
-* background QC mode (`--bg-qc`)
-* per-run flowchart generation
-* RAM estimation and resource warnings
-* self-contained HTML flowchart output
 
 ---
 
@@ -469,7 +447,7 @@ It warns when the estimated memory is likely to exceed the available memory or w
 
 ### Recommended starting point on Nibbler-like nodes
 
-The header suggests a typical setup along these lines:
+A typical setup for high-troughput targeted seq data is along these lines:
 
 * `--cpus-per-task=60`
 * `--mem=450G`
@@ -542,69 +520,6 @@ Open `pipeline_flowchart.html` in a browser and print it to PDF. The script also
 * Reduce `--parallel-samples` if memory becomes tight.
 * Use `--force` only when you explicitly want to rebuild everything.
 * For tiny or toy data, the default consensus thresholds may be too strict; the script itself notes that `--min-reads '1 1 1'` can help in such cases.
-
----
-
-## Common failure points
-
-### Missing reference index files
-
-The script expects:
-
-* `.fai`
-* `.dict`
-* BWA index files
-
-### FASTQ naming mismatch
-
-If no `R1` or `R2` files are found for a sample, or counts do not match, the sample will fail early.
-
-### Missing VCF index
-
-Every `--known-sites` and `--snp-vcf` file must be indexed with `.tbi` or `.csi`.
-
-### Insufficient memory
-
-The pipeline will warn when the predicted memory footprint is too high for the requested Slurm resources.
-
----
-
-## Notes for future maintainers
-
-The script is intentionally verbose and defensive. It uses:
-
-* `set -euo pipefail`
-* explicit output checks after important steps
-* background task tracking and log collection
-* per-step checkpoints
-* module probing at startup
-* resource sanity checks
-* generated flowcharts to make the run self-documenting
-
-If you add new steps, try to keep the same design principles:
-
-* checkpoint every expensive stage,
-* log every derived setting,
-* update the flowchart summary,
-* and keep QC outputs discoverable by MultiQC.
-
----
-
-## Example run structure
-
-A typical successful run will produce:
-
-* one final BAM per sample
-* a QC folder with per-sample metrics
-* a MultiQC HTML summary
-* a self-contained HTML flowchart of the exact run
-* a detailed log of the run and per-sample processing
-
----
-
-## License / usage
-
-Add your lab’s preferred license, citation text, or institutional usage note here if needed.
 
 ---
 
