@@ -1,64 +1,77 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_consensus_preprocess.sh                                    v1.7.0
+# twist_umi_preprocess.sh                                              v2.0.0
 #
-# FASTQ (demultiplexed, PE150) -> duplex-consensus BAM preprocessing pipeline
+# FASTQ (demultiplexed, PE150) -> consensus OR UMI-aware-deduplicated BAM
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
 #
-# CHANGES IN v1.7.0:
+# CHANGES IN v2.0.0:
 #
-#   FIX — picard_common argument order
-#     picard 2.27.5 rejects 'VERBOSITY=WARNING' as the first positional
-#     argument; picard expects the sub-command name first, then args.
-#     TMP_DIR and VERBOSITY=WARNING are now appended AFTER "$@".
+#   MAJOR — Dual processing modes: --mode consensus|dedup
+#     consensus (default): full duplex-consensus calling via fgbio
+#       Steps 01-18C unchanged from v1.x. Final BAM: {SAMPLE}.consensus.bam
+#     dedup: UMI-aware duplicate marking via picard MarkDuplicates
+#       BARCODE_TAG=RX, DUPLEX_UMI=true (duplex-aware; picard handles
+#       both '+' and '-' UMI separators from fgbio CopyUmiFromReadName).
+#       Branches at step 13D; no consensus re-alignment.
+#       Final BAM: {SAMPLE}.dedup.bam
+#       Metrics: {SAMPLE}.markdup_metrics.txt -> MultiQC Picard MarkDuplicates
+#     Steps 01-12 are 100% shared between both modes.
 #
-#   SPEED — Steps 04+05 background overlap (--bg-qc)
-#     FastQC (trimmed) and FastqToSam both read TRIMMED_R1/R2 read-only and
-#     write to completely separate outputs (QC dir vs UBAM). Safe to overlap.
-#     FastQC trimmed is launched in background; FastqToSam runs in foreground.
-#     bg_wait_all is called before any cleanup that touches TRIMMED files.
-#     Expected saving: ~45s per sample.
+#   NEW — fgbio ErrorRateByReadPosition (--error-rate + --snp-vcf)
+#     Profiles base error rates by read position, masking known-variant sites.
+#     Step 12b [pre]:  on PRE_CONS_BAM, bg in 11+12+13 group (--bg-qc) or
+#                      sequential after step 12 (no --bg-qc).
+#                      Output: {SAMPLE}.pre.error_rate_by_read_position.txt
+#     Step 21  [post]: on FINAL_BAM, always bg in 19+20+21 parallel group.
+#                      Output: {SAMPLE}.post.error_rate_by_read_position.txt
+#     Uses TARGET_BED as --intervals to restrict to panel (faster).
+#     Both outputs feed MultiQC fgbio section.
 #
-#   SPEED — Steps 19+20 parallel (always)
-#     CollectHsMetrics (post-consensus) and samtools flagstat/idxstats all
-#     read FINAL_BAM read-only and write to separate QC files. Launched as
-#     three independent background jobs; waited on before sample completes.
-#     Expected saving: 30-120s per sample depending on consensus BAM size.
+#   NEW — samtools stats after alignment (step 08b)
+#     Always background during step 09 (MergeBamAlignment).
+#     Both read/write to separate locations — no conflict.
+#     Output: {SAMPLE}.samtools_stats.txt -> MultiQC samtools section.
 #
-#   SIMPLIFICATION — Auto-derive java-mem from SLURM memory
-#     If --java-mem is not specified and SLURM_MEM_PER_NODE is set, the JVM
-#     heap is auto-set to (SLURM_MEM_PER_NODE / parallel_samples) * 0.6,
-#     capped at 24 GB. Users relying on sbatch #SBATCH --mem no longer need
-#     to pass --java-mem manually in most cases.
-#     --threads also auto-uses $SLURM_CPUS_PER_TASK; no explicit --threads
-#     needed when submitted via sbatch.
+#   NEW — VCF sharing (--snp-vcf / --known-sites / --bqsr / --error-rate)
+#     --snp-vcf FILE    VCF for ErrorRateByReadPosition (repeat for multiple;
+#                       auto-enabled when provided together with --error-rate)
+#     --known-sites FILE  VCF for BQSR (existing; repeat for multiple)
+#     --bqsr            Explicit BQSR flag (also auto-set by --known-sites)
+#     --error-rate      Enable ErrorRateByReadPosition
+#     Sharing rules applied in validate_inputs:
+#       BQSR on, no --known-sites  -> use --snp-vcf list as known-sites
+#       --error-rate, no --snp-vcf -> use --known-sites list as SNP list
+#     Example: --bqsr --error-rate --snp-vcf dbsnp.vcf shares one VCF for both.
 #
-#   FIX — Pool harvest array double-assignment typo in v1.6.0
+#   NEW — Pipeline flowchart per run
+#     {output-dir}/pipeline_flowchart.md: Mermaid diagram + step table.
+#     Adapts to current mode, BQSR, ErrorRate, bg-qc configuration.
+#     Shows tool+version, fg/bg tags, intermediate file names, step numbers.
+#     Generated in main() before sample processing.
 #
-# ALL PREVIOUS FIXES PRESERVED:
-#   v1.1 — multiqc (lowercase); set -euo pipefail after every activate_tools;
-#           bwa -Y; ckpt_clear; CollectInsertSizeMetrics non-fatal.
-#   v1.2 — READ_GROUP_NAME=${SAMPLE}; IFS-safe MIN_READS; non-interleaved
-#           SamToFastq; BAM files sample-prefixed; check_output.
-#   v1.3 — bwa -K 100000000 ([E::aux_parse] batch bug); empty-consensus guard.
-#   v1.4 — picard SortSam SO=queryname on consensus unaligned BAM (step 14/17).
-#   v1.5 — --parallel-samples with pool; module caching; no redundant samtools
-#           index (08/16); fgbio --threads; --bg-qc (02+03, 11+12+13).
-#   v1.6 — PARALLEL_SAMPLES=1 inside subshell (double-division bug fix);
-#           VERBOSITY=WARNING picard; fgbio --log-level Warning; bwa [M:: filter;
-#           SBATCH/hardware recommendations.
+# BREAKING CHANGES from v1.x:
+#   Final BAM renamed: {SAMPLE}.final.bam -> {SAMPLE}.consensus.bam or .dedup.bam
+#   Checkpoints from v1.x incompatible — use --force when reusing output dirs.
 #
-# QUICK START (nibbler cpu_r6515, 12 large samples, recommended test B):
+# ALL PREVIOUS FIXES PRESERVED (v1.1-v1.7.0):
+#   See v1.7.0 header for full history (picard arg order, bg overlaps,
+#   java-mem auto-derive, PARALLEL_SAMPLES subshell, RX tag verify, etc.)
+#
+# QUICK START (nibbler cpu_r6515, 12 samples, consensus mode):
 #   sbatch --partition=cpu_r6515 --cpus-per-task=60 --mem=450G --time=24:00:00 \
-#     twist_umi_consensus_preprocess.sh \
+#     twist_umi_preprocess_v2.0.0.sh \
 #     --input-dir /path/to/fastqs --output-dir ./out \
 #     --sample-sheet samples.txt \
-#     --reference /path/to/hg38.fasta --target-bed panel.bed \
-#     --parallel-samples 6 --bg-qc --cleanup-intermediate
+#     --reference hg38.fasta --target-bed panel.bed \
+#     --parallel-samples 6 --bg-qc --cleanup-intermediate \
+#     --mode consensus
 #
-# (No --threads or --java-mem needed when using sbatch with --mem.)
+# QUICK START (dedup mode + error rate + BQSR sharing one dbSNP VCF):
+#   sbatch ... twist_umi_preprocess_v2.0.0.sh \
+#     ... --mode dedup --bqsr --error-rate \
+#     --snp-vcf /path/to/Homo_sapiens_assembly38.dbsnp138.vcf.gz
 # ==============================================================================
-# SBATCH defaults optimised for nibbler cpu_r6515 (64 CPUs, 514 GB):
 #SBATCH --partition=cpu_r6515
 #SBATCH --job-name=twist_umi_preprocess
 #SBATCH --cpus-per-task=60
@@ -71,17 +84,17 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="1.7.0"
+readonly SCRIPT_VERSION="2.0.0"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
 
-# ── Thread / memory defaults ───────────────────────────────────────────────────
+# -- Thread / memory defaults ---------------------------------------------------
 THREADS="${SLURM_CPUS_PER_TASK:-8}"
-JAVA_MEM=""            # auto-derived below if empty
-BWA_CHUNK=100000000    # -K: 100 Mbp bwa 0.7.17 batch-boundary bug fix
+JAVA_MEM=""
+BWA_CHUNK=100000000
 
-# ── Module versions ────────────────────────────────────────────────────────────
+# -- Module versions ------------------------------------------------------------
 MOD_BWA="BWA/0.7.17-GCCcore-11.3.0"
 MOD_SAMTOOLS="SAMtools/1.17-GCCcore-11.3.0"
 MOD_FASTQC="FastQC/0.12.1-Java-11-LTS"
@@ -89,15 +102,15 @@ MOD_CUTADAPT="cutadapt/4.2-GCCcore-11.3.0"
 MOD_PICARD="picard/2.27.5-Java-15"
 MOD_FGBIO="fgbio/2.2.1-Java-8"
 MOD_GATK="GATK/4.3.0.0-GCCcore-11.3.0-Java-11"
-MOD_MULTIQC="multiqc/1.22.3-GCCcore-11.3.0"   # lowercase 'multiqc'
+MOD_MULTIQC="multiqc/1.22.3-GCCcore-11.3.0"
 MOD_R="R/4.4.2-foss-2022a-bare"
 BASE_MODULES=""
 
-# ── Adapter sequences ──────────────────────────────────────────────────────────
+# -- Adapter sequences ----------------------------------------------------------
 ADAPTER_R1="AGATCGGAAGAGCACACGTCTGAACTCCAGTCA"
 ADAPTER_R2="AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT"
 
-# ── Twist UMI pipeline parameters ─────────────────────────────────────────────
+# -- Twist UMI pipeline parameters ---------------------------------------------
 MIN_READS="2 1 1"
 ERROR_RATE_PRE_UMI=45
 ERROR_RATE_POST_UMI=30
@@ -107,15 +120,17 @@ GROUP_EDITS=1
 CUTADAPT_MIN_LENGTH=36
 CUTADAPT_QUALITY=20
 
-# ── Feature flags ──────────────────────────────────────────────────────────────
+# -- Feature flags --------------------------------------------------------------
+PIPELINE_MODE="consensus"   # consensus | dedup
 DO_BQSR=false
+DO_ERROR_RATE=false
 DO_CLEANUP=false
 DO_INTERMEDIATE_CLEANUP=false
 DO_BG_QC=false
 PARALLEL_SAMPLES=1
 FORCE=false
 
-# ── Required arguments ─────────────────────────────────────────────────────────
+# -- Required arguments ---------------------------------------------------------
 INPUT_DIR=""
 OUTPUT_DIR=""
 SAMPLE_SHEET=""
@@ -123,13 +138,14 @@ REFERENCE=""
 TARGET_BED=""
 BAIT_BED=""
 KNOWN_SITES_LIST=()
+SNP_VCF_LIST=()
 REFERENCE_DICT=""
 TARGET_INTERVAL_LIST=""
 BAIT_INTERVAL_LIST=""
 LOGFILE=""
 CHECKPOINT_BASE=""
 
-# ── Module caching (per-process) ───────────────────────────────────────────────
+# -- Module caching (per-process) -----------------------------------------------
 _LAST_TOOLSET=""
 
 # ==============================================================================
@@ -225,52 +241,51 @@ REQUIRED
   --reference   FILE  Reference FASTA (requires .fai and .dict)
   --target-bed  FILE  Target-regions BED file
 
+MODE
+  --mode STR    Processing mode: consensus | dedup  [default: consensus]
+                  consensus: fgbio duplex consensus calling (steps 01-18C)
+                             Final BAM: {SAMPLE}.consensus.bam
+                  dedup:     picard MarkDuplicates UMI-aware deduplication
+                             (BARCODE_TAG=RX, DUPLEX_UMI=true)
+                             Final BAM: {SAMPLE}.dedup.bam
+
 OPTIONAL
   --bait-bed    FILE  Bait/probe BED  [default: same as target]
-  --known-sites FILE  VCF for BQSR (repeat for multiple files)
-  --parallel-samples N  Run N samples concurrently.
-                        Threads and memory are divided equally among samples.
-                        Recommended: N=4-6 on a 60-CPU node.  [default: 1]
+  --known-sites FILE  VCF for BQSR (repeat for multiple; auto-enables BQSR)
+  --bqsr              Explicitly enable BQSR (requires --known-sites or --snp-vcf)
+  --snp-vcf     FILE  VCF of known SNPs for ErrorRateByReadPosition
+                      (repeat for multiple; auto-shares with BQSR if needed)
+  --error-rate        Enable fgbio ErrorRateByReadPosition (pre + post BAM).
+                      Requires --snp-vcf, or --known-sites (shared automatically).
+  --parallel-samples N  Run N samples concurrently.  [default: 1]
   --bg-qc             Overlap QC/metrics steps with adjacent pipeline steps.
-                        FastQC raw runs with cutadapt; FastQC trimmed runs with
-                        FastqToSam; metrics (steps 11-12) run with GroupByUmi.
-                        QC failures are non-fatal warnings.  [default: off]
-  --threads     INT   Total CPUs for this job.
-                        [default: \$SLURM_CPUS_PER_TASK or 8]
-                        NOTE: When using sbatch --cpus-per-task=N, this is set
-                        automatically. You do NOT need to specify --threads.
-  --java-mem    STR   JVM heap size, e.g. 12g.
-                        [default: auto-derived from \$SLURM_MEM_PER_NODE,
-                        or 8g if not running under SLURM]
-  --min-reads   STR   CallDuplexConsensusReads min-reads  [default: "${MIN_READS}"]
-  --bwa-chunk   INT   bwa -K chunk size in bp  [default: ${BWA_CHUNK}]
+  --threads     INT   Total CPUs.  [default: \$SLURM_CPUS_PER_TASK or 8]
+  --java-mem    STR   JVM heap, e.g. 12g.  [default: auto-derived from SLURM]
+  --min-reads   STR   fgbio min-reads  [default: "${MIN_READS}"]
+  --bwa-chunk   INT   bwa -K chunk size  [default: ${BWA_CHUNK}]
   --cleanup           Remove per-sample tmp directory on success
-  --cleanup-intermediate  Remove large intermediate files as soon as safe.
-                        Strongly recommended for large batches.
+  --cleanup-intermediate  Remove large intermediates as soon as safe
   --force             Ignore checkpoints; re-run all steps
   --base-modules STR  Space-separated extra modules to load first
 
-MODULE OVERRIDES (rarely needed)
+MODULE OVERRIDES
   --mod-bwa/samtools/fastqc/cutadapt/picard/fgbio/gatk/multiqc/r STR
 
   --help              Print this message and exit
 
+VCF SHARING (BQSR + ErrorRateByReadPosition)
+  If --bqsr is enabled but no --known-sites provided: uses --snp-vcf list.
+  If --error-rate enabled but no --snp-vcf provided: uses --known-sites list.
+  Minimal example sharing one dbSNP VCF for both:
+    --bqsr --error-rate --snp-vcf /path/to/dbsnp138.vcf.gz
+
 NIBBLER CLUSTER — RECOMMENDED SETTINGS (cpu_r6515, 64 CPUs, 514 GB)
-  For a batch of 12+ large samples, two strategies are worth comparing:
-
-  Strategy A (4 samples, 15 threads each):
-    #SBATCH --cpus-per-task=60 --mem=450G
-    script: --parallel-samples 4 --bg-qc --cleanup-intermediate
-
-  Strategy B (6 samples, 10 threads each)  <-- likely faster overall:
+  Strategy B (6 samples, 10 threads each) recommended:
     #SBATCH --cpus-per-task=60 --mem=450G
     script: --parallel-samples 6 --bg-qc --cleanup-intermediate
 
-  bwa scales well to 8-12 threads; Strategy B keeps each sample near-optimal.
-  For cpu_r630 (28 CPUs, 257 GB): --cpus-per-task=26 --mem=200G
-    script: --parallel-samples 2 --bg-qc
-
-  No --threads or --java-mem needed with sbatch -- both are auto-derived.
+  Dedup mode is faster than consensus (no second bwa alignment).
+  With --error-rate, add ~10% extra wall-time estimate.
 
 EOF
 }
@@ -282,32 +297,36 @@ parse_args() {
     [[ $# -eq 0 ]] && { usage; exit 0; }
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --input-dir)             INPUT_DIR="$2";           shift 2 ;;
-            --output-dir)            OUTPUT_DIR="$2";          shift 2 ;;
-            --sample-sheet)          SAMPLE_SHEET="$2";        shift 2 ;;
-            --reference)             REFERENCE="$2";           shift 2 ;;
-            --target-bed)            TARGET_BED="$2";          shift 2 ;;
-            --bait-bed)              BAIT_BED="$2";            shift 2 ;;
-            --known-sites)           KNOWN_SITES_LIST+=("$2"); shift 2 ;;
-            --threads)               THREADS="$2";             shift 2 ;;
-            --java-mem)              JAVA_MEM="$2";            shift 2 ;;
-            --min-reads)             MIN_READS="$2";           shift 2 ;;
-            --bwa-chunk)             BWA_CHUNK="$2";           shift 2 ;;
-            --parallel-samples)      PARALLEL_SAMPLES="$2";   shift 2 ;;
-            --bg-qc)                 DO_BG_QC=true;           shift   ;;
-            --cleanup)               DO_CLEANUP=true;          shift   ;;
+            --input-dir)             INPUT_DIR="$2";             shift 2 ;;
+            --output-dir)            OUTPUT_DIR="$2";            shift 2 ;;
+            --sample-sheet)          SAMPLE_SHEET="$2";          shift 2 ;;
+            --reference)             REFERENCE="$2";             shift 2 ;;
+            --target-bed)            TARGET_BED="$2";            shift 2 ;;
+            --bait-bed)              BAIT_BED="$2";              shift 2 ;;
+            --mode)                  PIPELINE_MODE="$2";         shift 2 ;;
+            --known-sites)           KNOWN_SITES_LIST+=("$2");   shift 2 ;;
+            --bqsr)                  DO_BQSR=true;               shift   ;;
+            --snp-vcf)               SNP_VCF_LIST+=("$2");       shift 2 ;;
+            --error-rate)            DO_ERROR_RATE=true;         shift   ;;
+            --threads)               THREADS="$2";               shift 2 ;;
+            --java-mem)              JAVA_MEM="$2";              shift 2 ;;
+            --min-reads)             MIN_READS="$2";             shift 2 ;;
+            --bwa-chunk)             BWA_CHUNK="$2";             shift 2 ;;
+            --parallel-samples)      PARALLEL_SAMPLES="$2";      shift 2 ;;
+            --bg-qc)                 DO_BG_QC=true;              shift   ;;
+            --cleanup)               DO_CLEANUP=true;            shift   ;;
             --cleanup-intermediate)  DO_INTERMEDIATE_CLEANUP=true; shift ;;
-            --force)                 FORCE=true;               shift   ;;
-            --base-modules)          BASE_MODULES="$2";        shift 2 ;;
-            --mod-bwa)               MOD_BWA="$2";             shift 2 ;;
-            --mod-samtools)          MOD_SAMTOOLS="$2";       shift 2 ;;
-            --mod-fastqc)            MOD_FASTQC="$2";         shift 2 ;;
-            --mod-cutadapt)          MOD_CUTADAPT="$2";       shift 2 ;;
-            --mod-picard)            MOD_PICARD="$2";          shift 2 ;;
-            --mod-fgbio)             MOD_FGBIO="$2";          shift 2 ;;
-            --mod-gatk)              MOD_GATK="$2";           shift 2 ;;
-            --mod-multiqc)           MOD_MULTIQC="$2";        shift 2 ;;
-            --mod-r)                 MOD_R="$2";              shift 2 ;;
+            --force)                 FORCE=true;                 shift   ;;
+            --base-modules)          BASE_MODULES="$2";          shift 2 ;;
+            --mod-bwa)               MOD_BWA="$2";               shift 2 ;;
+            --mod-samtools)          MOD_SAMTOOLS="$2";          shift 2 ;;
+            --mod-fastqc)            MOD_FASTQC="$2";            shift 2 ;;
+            --mod-cutadapt)          MOD_CUTADAPT="$2";          shift 2 ;;
+            --mod-picard)            MOD_PICARD="$2";            shift 2 ;;
+            --mod-fgbio)             MOD_FGBIO="$2";             shift 2 ;;
+            --mod-gatk)              MOD_GATK="$2";              shift 2 ;;
+            --mod-multiqc)           MOD_MULTIQC="$2";           shift 2 ;;
+            --mod-r)                 MOD_R="$2";                 shift 2 ;;
             --help|-h)               usage; exit 0 ;;
             *) die "Unknown argument: '$1'. See --help." ;;
         esac
@@ -318,28 +337,24 @@ parse_args() {
 # AUTO-DERIVE java-mem FROM SLURM MEMORY
 # ==============================================================================
 derive_java_mem() {
-    [[ -n "$JAVA_MEM" ]] && return   # user already set it
-
+    [[ -n "$JAVA_MEM" ]] && return
     local mem_mb=0
     if [[ -n "${SLURM_MEM_PER_NODE:-}" ]]; then
         mem_mb="$SLURM_MEM_PER_NODE"
     elif [[ -n "${SLURM_MEM_PER_CPU:-}" && -n "${SLURM_CPUS_PER_TASK:-}" ]]; then
         mem_mb=$(( SLURM_MEM_PER_CPU * SLURM_CPUS_PER_TASK ))
     fi
-
     if [[ $mem_mb -gt 0 ]]; then
-        # Per-sample allocation = total / parallel_samples
         local per_sample_mb=$(( mem_mb / PARALLEL_SAMPLES ))
-        # JVM heap = 60% of per-sample memory, cap at 24 GB
         local heap_mb=$(( per_sample_mb * 60 / 100 ))
         local heap_gb=$(( heap_mb / 1024 ))
         [[ $heap_gb -lt 4  ]] && heap_gb=4
         [[ $heap_gb -gt 24 ]] && heap_gb=24
         JAVA_MEM="${heap_gb}g"
-        log "Auto-derived java-mem: ${JAVA_MEM}  (from SLURM_MEM_PER_NODE=${mem_mb} MB, parallel_samples=${PARALLEL_SAMPLES})"
+        log "Auto-derived java-mem: ${JAVA_MEM}  (SLURM_MEM_PER_NODE=${mem_mb} MB, parallel_samples=${PARALLEL_SAMPLES})"
     else
         JAVA_MEM="8g"
-        log "java-mem defaulting to ${JAVA_MEM} (no SLURM memory info available)"
+        log "java-mem defaulting to ${JAVA_MEM} (no SLURM memory info)"
     fi
 }
 
@@ -355,16 +370,18 @@ validate_inputs() {
     [[ -z "$TARGET_BED"   ]] && { error "--target-bed required";   ok=false; }
     [[ "$ok" == false ]] && die "Missing required arguments. Use --help."
 
+    [[ "$PIPELINE_MODE" == "consensus" || "$PIPELINE_MODE" == "dedup" ]] \
+        || die "--mode must be 'consensus' or 'dedup' (got: '${PIPELINE_MODE}')"
+
     [[ -d "$INPUT_DIR"    ]] || die "Input dir not found: ${INPUT_DIR}"
     [[ -f "$SAMPLE_SHEET" ]] || die "Sample sheet not found: ${SAMPLE_SHEET}"
     [[ -f "$REFERENCE"    ]] || die "Reference FASTA not found: ${REFERENCE}"
     [[ -f "$TARGET_BED"   ]] || die "Target BED not found: ${TARGET_BED}"
-    [[ -f "${REFERENCE}.fai" ]] \
-        || die ".fai missing. Run: samtools faidx ${REFERENCE}"
+    [[ -f "${REFERENCE}.fai" ]] || die ".fai missing. Run: samtools faidx ${REFERENCE}"
 
-    if   [[ -f "${REFERENCE%.fa}.dict"    ]]; then REFERENCE_DICT="${REFERENCE%.fa}.dict"
-    elif [[ -f "${REFERENCE%.fasta}.dict" ]]; then REFERENCE_DICT="${REFERENCE%.fasta}.dict"
-    elif [[ -f "${REFERENCE}.dict"        ]]; then REFERENCE_DICT="${REFERENCE}.dict"
+    if   [[ -f "${REFERENCE%.fa}.dict"     ]]; then REFERENCE_DICT="${REFERENCE%.fa}.dict"
+    elif [[ -f "${REFERENCE%.fasta}.dict"  ]]; then REFERENCE_DICT="${REFERENCE%.fasta}.dict"
+    elif [[ -f "${REFERENCE}.dict"         ]]; then REFERENCE_DICT="${REFERENCE}.dict"
     else die ".dict not found for ${REFERENCE}"; fi
 
     local bwt_found=false
@@ -373,11 +390,38 @@ validate_inputs() {
     done
     [[ "$bwt_found" == true ]] || die "BWA index (.bwt) not found."
 
+    # Validate explicit --known-sites
     for vcf in "${KNOWN_SITES_LIST[@]+"${KNOWN_SITES_LIST[@]}"}"; do
-        [[ -f "$vcf" ]] || die "Known-sites VCF not found: ${vcf}"
-        [[ -f "${vcf}.tbi" || -f "${vcf}.csi" ]] || die "VCF index not found."
+        [[ -f "$vcf" ]] || die "--known-sites VCF not found: ${vcf}"
+        [[ -f "${vcf}.tbi" || -f "${vcf}.csi" ]] || die "VCF index (.tbi/.csi) not found: ${vcf}"
     done
     [[ ${#KNOWN_SITES_LIST[@]} -gt 0 ]] && DO_BQSR=true
+
+    # Validate explicit --snp-vcf
+    for vcf in "${SNP_VCF_LIST[@]+"${SNP_VCF_LIST[@]}"}"; do
+        [[ -f "$vcf" ]] || die "--snp-vcf VCF not found: ${vcf}"
+        [[ -f "${vcf}.tbi" || -f "${vcf}.csi" ]] || die "VCF index (.tbi/.csi) not found: ${vcf}"
+    done
+
+    # -- VCF sharing logic -------------------------------------------------------
+    # BQSR requested but no --known-sites -> fall back to --snp-vcf
+    if [[ "$DO_BQSR" == true && ${#KNOWN_SITES_LIST[@]} -eq 0 ]]; then
+        [[ ${#SNP_VCF_LIST[@]} -gt 0 ]] \
+            || die "BQSR requires --known-sites or (when --error-rate) --snp-vcf"
+        KNOWN_SITES_LIST=("${SNP_VCF_LIST[@]}")
+        log "BQSR: using --snp-vcf list as known-sites (VCF sharing)"
+    fi
+    # --error-rate requested but no --snp-vcf -> fall back to --known-sites
+    if [[ "$DO_ERROR_RATE" == true && ${#SNP_VCF_LIST[@]} -eq 0 ]]; then
+        [[ ${#KNOWN_SITES_LIST[@]} -gt 0 ]] \
+            || die "--error-rate requires --snp-vcf or (when --bqsr) --known-sites"
+        SNP_VCF_LIST=("${KNOWN_SITES_LIST[@]}")
+        log "ErrorRateByReadPosition: using --known-sites list as SNP VCFs (VCF sharing)"
+    fi
+    # Sanity: --error-rate still needs VCFs after sharing
+    if [[ "$DO_ERROR_RATE" == true && ${#SNP_VCF_LIST[@]} -eq 0 ]]; then
+        die "--error-rate enabled but no SNP VCFs available (provide --snp-vcf)"
+    fi
 
     if [[ -n "$BAIT_BED" ]]; then
         [[ -f "$BAIT_BED" ]] || die "Bait BED not found: ${BAIT_BED}"
@@ -411,9 +455,6 @@ init_modules() {
     log "Module system ready"
 }
 
-# activate_tools TOOLSET
-# Module caching: skip purge+load if the requested toolset is already active.
-# LMOD eval silently resets set -e/pipefail; always restore at end.
 activate_tools() {
     local toolset="$1"
     [[ "$_LAST_TOOLSET" == "$toolset" ]] && return 0
@@ -491,7 +532,7 @@ check_disk_space() {
 }
 
 # ==============================================================================
-# INTERVAL LIST PREPARATION (once per output dir, cached)
+# INTERVAL LIST PREPARATION
 # ==============================================================================
 prepare_interval_lists() {
     local scratch="${OUTPUT_DIR}/tmp/intervals"
@@ -503,7 +544,6 @@ prepare_interval_lists() {
         log "Interval lists already present, skipping"; return
     fi
 
-    # Keep VERBOSITY=INFO for BedToIntervalList (runs once, few lines)
     activate_tools picard
     log "Converting BED -> Picard interval lists..."
     local -A BEDS=(  [target]="$TARGET_BED"           [bait]="$BAIT_BED" )
@@ -550,6 +590,232 @@ find_fastqs() {
 }
 
 # ==============================================================================
+# PIPELINE FLOWCHART GENERATOR
+# Writes {output-dir}/pipeline_flowchart.md with Mermaid diagram + step table.
+# Adapts to current mode, BQSR, ErrorRate, bg-qc configuration.
+# Call from main() after configuration is finalised.
+# ==============================================================================
+generate_flowchart() {
+    local out="${OUTPUT_DIR}/pipeline_flowchart.md"
+    log "Generating pipeline flowchart -> ${out}"
+
+    # Extract short version strings from module names (e.g. "BWA/0.7.17-GCC..." -> "0.7.17")
+    local bwa_v;  bwa_v=$(echo  "$MOD_BWA"      | sed 's|.*/||;s/-.*//')
+    local sam_v;  sam_v=$(echo  "$MOD_SAMTOOLS"  | sed 's|.*/||;s/-.*//')
+    local fqc_v;  fqc_v=$(echo  "$MOD_FASTQC"   | sed 's|.*/||;s/-.*//')
+    local cut_v;  cut_v=$(echo  "$MOD_CUTADAPT"  | sed 's|.*/||;s/-.*//')
+    local pic_v;  pic_v=$(echo  "$MOD_PICARD"    | sed 's|.*/||;s/-.*//')
+    local fgb_v;  fgb_v=$(echo  "$MOD_FGBIO"    | sed 's|.*/||;s/-.*//')
+    local gat_v;  gat_v=$(echo  "$MOD_GATK"     | sed 's|.*/||;s/-.*//')
+
+    local mode_label
+    if [[ "$PIPELINE_MODE" == "consensus" ]]; then
+        mode_label="**consensus** (fgbio duplex calling)"
+    else
+        mode_label="**dedup** (picard MarkDuplicates UMI-aware)"
+    fi
+
+    {
+    cat <<HEADER
+# Pipeline Flowchart — v${SCRIPT_VERSION}
+
+| Parameter | Value |
+|-----------|-------|
+| Version | ${SCRIPT_VERSION} |
+| Generated | $(date '+%Y-%m-%dT%H:%M:%S') |
+| Mode | ${mode_label} |
+| BQSR | ${DO_BQSR} |
+| ErrorRateByReadPosition | ${DO_ERROR_RATE} |
+| Background QC | ${DO_BG_QC} |
+| Parallel samples | ${PARALLEL_SAMPLES} |
+| Threads (total) | ${THREADS} |
+
+> **Legend:** Blue = foreground step | Orange = background step | Green = optional step  
+> Dashed arrows (-.->): background step finishes before the next node proceeds.  
+> File names shown without sample prefix for brevity ({SAMPLE} is implicit).
+
+\`\`\`mermaid
+flowchart TD
+    classDef fg   fill:#2d7dd2,color:#fff,stroke:#1a5fa8,stroke-width:2px
+    classDef bg   fill:#e07000,color:#fff,stroke:#a05000,stroke-width:2px
+    classDef opt  fill:#4a8c0f,color:#fff,stroke:#366008,stroke-width:2px
+    classDef io   fill:#f0f0ed,stroke:#888,color:#333,stroke-width:1px
+
+    IN(["INPUT\n{SAMPLE}_*_R1/R2.fastq.gz"]):::io
+
+    S01["01 · Merge FASTQ lanes [FG]\ncat / ln -s\nmerged_R1.fastq.gz\nmerged_R2.fastq.gz"]:::fg
+    S02["02 · FastQC raw [BG]\nFastQC ${fqc_v}\n{SAMPLE}_R1/R2_fastqc.html/zip"]:::bg
+    S03["03 · Cutadapt [FG]\ncutadapt ${cut_v}\ntrimmed_R1/R2.fastq.gz\n{SAMPLE}.cutadapt.json"]:::fg
+    S04["04 · FastQC trimmed [BG]\nFastQC ${fqc_v}\ntrimmed_*_fastqc.html/zip"]:::bg
+    S05["05 · FastqToSam [FG]\npicard ${pic_v}\nunaligned.bam"]:::fg
+    S06["06 · CopyUmiFromReadName\nfgbio ${fgb_v}\nunaligned_umi.bam"]:::fg
+    S07["07 · SamToFastq\npicard ${pic_v}\nalign_R1/R2.fastq.gz"]:::fg
+    S08["08 · bwa mem + samtools sort [FG]\nbwa ${bwa_v} + samtools ${sam_v}\naligned.bam"]:::fg
+    S08b["08b · samtools stats [BG]\nsamtools ${sam_v}\n{SAMPLE}.samtools_stats.txt"]:::bg
+    S09["09 · MergeBamAlignment [FG]\npicard ${pic_v}\nmerged.bam"]:::fg
+HEADER
+
+    if [[ "$DO_BQSR" == true ]]; then
+        cat <<BQSR
+    S10["10 · GATK BQSR [OPT]\nGATK ${gat_v}\nrecalibrated.bam"]:::opt
+BQSR
+    fi
+
+    cat <<METRICS
+    S11["11 · CollectHsMetrics pre [BG]\npicard ${pic_v}\n{SAMPLE}.hs_metrics_pre.txt\n{SAMPLE}.per_target_coverage_pre.txt"]:::bg
+    S12["12 · AlignmentSummary + InsertSize [BG]\npicard ${pic_v}\n{SAMPLE}.alignment_summary_metrics.txt\n{SAMPLE}.insert_size_metrics.txt"]:::bg
+METRICS
+
+    if [[ "$DO_ERROR_RATE" == true ]]; then
+        cat <<ERRPRE
+    S12b["12b · ErrorRateByReadPosition pre [BG]\nfgbio ${fgb_v}\n{SAMPLE}.pre.error_rate_by_read_position.txt"]:::bg
+ERRPRE
+    fi
+
+    if [[ "$PIPELINE_MODE" == "consensus" ]]; then
+        cat <<CONS
+    S13["13 · GroupReadsByUmi [FG]\nfgbio ${fgb_v}\ngrouped.bam\n{SAMPLE}.family_size_histogram.txt"]:::fg
+    S14["14 · CallDuplexConsensusReads + SortSam\nfgbio ${fgb_v}\nconsensus_unaligned.bam"]:::fg
+    S15["15 · SamToFastq consensus\npicard ${pic_v}\nconsensus_R1/R2.fastq.gz"]:::fg
+    S16["16 · bwa mem consensus + sort\nbwa ${bwa_v} + samtools ${sam_v}\nconsensus_aligned.bam"]:::fg
+    S17["17 · MergeBamAlignment consensus\npicard ${pic_v}\nconsensus_merged.bam"]:::fg
+    S18["18 · AddOrReplaceReadGroups\npicard ${pic_v}\n{SAMPLE}.consensus.bam FINAL"]:::fg
+CONS
+    else
+        cat <<DEDUP
+    S13D["13D · MarkDuplicates UMI-aware [FG]\npicard ${pic_v}\nBARCODE_TAG=RX DUPLEX_UMI=true\n{SAMPLE}.dedup.bam FINAL\n{SAMPLE}.markdup_metrics.txt"]:::fg
+DEDUP
+    fi
+
+    cat <<POST
+    S19["19 · CollectHsMetrics post [BG]\npicard ${pic_v}\n{SAMPLE}.hs_metrics_post.txt\n{SAMPLE}.per_target_coverage_post.txt"]:::bg
+    S20["20 · flagstat + idxstats [BG]\nsamtools ${sam_v}\n{SAMPLE}.flagstat.txt\n{SAMPLE}.idxstats.txt"]:::bg
+POST
+
+    if [[ "$DO_ERROR_RATE" == true ]]; then
+        cat <<ERRPOST
+    S21["21 · ErrorRateByReadPosition post [BG]\nfgbio ${fgb_v}\n{SAMPLE}.post.error_rate_by_read_position.txt"]:::bg
+ERRPOST
+    fi
+
+    cat <<MQCOUT
+    OUT(["FINAL BAM + MultiQC Report\nmultiqc_report.html"]):::io
+
+    %% --- Edges ---
+    IN  --> S01
+    S01 --> S02
+    S01 --> S03
+    S02 -.-> S03
+    S03 --> S04
+    S03 --> S05
+    S04 -.-> S05
+    S05 --> S06 --> S07 --> S08
+    S08 --> S08b
+    S08 --> S09
+    S08b -.-> S09
+MQCOUT
+
+    if [[ "$DO_BQSR" == true ]]; then
+        echo "    S09 --> S10"
+        echo "    S10 --> S11"
+        echo "    S10 --> S12"
+        [[ "$DO_ERROR_RATE" == true ]] && echo "    S10 --> S12b"
+    else
+        echo "    S09 --> S11"
+        echo "    S09 --> S12"
+        [[ "$DO_ERROR_RATE" == true ]] && echo "    S09 --> S12b"
+    fi
+
+    if [[ "$PIPELINE_MODE" == "consensus" ]]; then
+        echo "    S11 -.-> S13"
+        echo "    S12 -.-> S13"
+        [[ "$DO_ERROR_RATE" == true ]] && echo "    S12b -.-> S13"
+        echo "    S13 --> S14 --> S15 --> S16 --> S17 --> S18"
+        echo "    S18 --> S19"
+        echo "    S18 --> S20"
+        [[ "$DO_ERROR_RATE" == true ]] && echo "    S18 --> S21"
+    else
+        echo "    S11 -.-> S13D"
+        echo "    S12 -.-> S13D"
+        [[ "$DO_ERROR_RATE" == true ]] && echo "    S12b -.-> S13D"
+        echo "    S13D --> S19"
+        echo "    S13D --> S20"
+        [[ "$DO_ERROR_RATE" == true ]] && echo "    S13D --> S21"
+    fi
+
+    cat <<EDGES_END
+    S19 -.-> OUT
+    S20 -.-> OUT
+EDGES_END
+    [[ "$DO_ERROR_RATE" == true ]] && echo "    S21 -.-> OUT"
+
+    echo '```'
+    echo ""
+    echo "## Step summary"
+    echo ""
+    echo "| Step | Tool | Mode | Output files | fg/bg |"
+    echo "|------|------|------|--------------|-------|"
+    echo "| 01 · Merge FASTQ lanes | cat / ln -s | shared | \`merged_R1/R2.fastq.gz\` | fg |"
+    echo "| 02 · FastQC raw | FastQC ${fqc_v} | shared | \`_R1/R2_fastqc.html/zip\` | bg with 03 |"
+    echo "| 03 · Cutadapt | cutadapt ${cut_v} | shared | \`trimmed_R1/R2.fastq.gz\`, \`*.cutadapt.json\` | fg |"
+    echo "| 04 · FastQC trimmed | FastQC ${fqc_v} | shared | \`trimmed_*_fastqc.html/zip\` | bg with 05 |"
+    echo "| 05 · FastqToSam | picard ${pic_v} | shared | \`unaligned.bam\` | fg |"
+    echo "| 06 · CopyUmiFromReadName | fgbio ${fgb_v} | shared | \`unaligned_umi.bam\` | fg |"
+    echo "| 07 · SamToFastq | picard ${pic_v} | shared | \`align_R1/R2.fastq.gz\` | fg |"
+    echo "| 08 · bwa mem + samtools sort | bwa ${bwa_v}, samtools ${sam_v} | shared | \`aligned.bam\` | fg |"
+    echo "| **08b · samtools stats** | samtools ${sam_v} | shared | \`{S}.samtools_stats.txt\` | **bg with 09** |"
+    echo "| 09 · MergeBamAlignment | picard ${pic_v} | shared | \`merged.bam\` | fg |"
+    [[ "$DO_BQSR" == true ]] && \
+        echo "| **10 · GATK BQSR** | GATK ${gat_v} | shared (opt) | \`recalibrated.bam\` | fg |"
+    echo "| 11 · CollectHsMetrics pre | picard ${pic_v} | shared | \`*.hs_metrics_pre.txt\` | bg with 13 |"
+    echo "| 12 · AlignmentSummary + InsertSize | picard ${pic_v} | shared | \`*.alignment_summary_metrics.txt\`, \`*.insert_size_metrics.txt\` | bg with 13 |"
+    [[ "$DO_ERROR_RATE" == true ]] && \
+        echo "| **12b · ErrorRateByReadPosition pre** | fgbio ${fgb_v} | shared (opt) | \`*.pre.error_rate_by_read_position.txt\` | **bg with 13** |"
+
+    if [[ "$PIPELINE_MODE" == "consensus" ]]; then
+        echo "| 13 · GroupReadsByUmi | fgbio ${fgb_v} | consensus | \`grouped.bam\`, \`*.family_size_histogram.txt\` | fg |"
+        echo "| 14 · CallDuplexConsensusReads | fgbio ${fgb_v} | consensus | \`consensus_unaligned.bam\` | fg |"
+        echo "| 15 · SamToFastq (consensus) | picard ${pic_v} | consensus | \`consensus_R1/R2.fastq.gz\` | fg |"
+        echo "| 16 · bwa mem (consensus) | bwa ${bwa_v}, samtools ${sam_v} | consensus | \`consensus_aligned.bam\` | fg |"
+        echo "| 17 · MergeBamAlignment (consensus) | picard ${pic_v} | consensus | \`consensus_merged.bam\` | fg |"
+        echo "| 18 · AddOrReplaceReadGroups | picard ${pic_v} | consensus | \`{SAMPLE}.consensus.bam\` ? | fg |"
+    else
+        echo "| **13D · MarkDuplicates UMI-aware** | picard ${pic_v} | dedup | \`{SAMPLE}.dedup.bam\` ?, \`*.markdup_metrics.txt\` | fg |"
+    fi
+
+    echo "| 19 · CollectHsMetrics post | picard ${pic_v} | shared | \`*.hs_metrics_post.txt\` | bg with 20 |"
+    echo "| 20 · flagstat + idxstats | samtools ${sam_v} | shared | \`*.flagstat.txt\`, \`*.idxstats.txt\` | bg with 19 |"
+    [[ "$DO_ERROR_RATE" == true ]] && \
+        echo "| **21 · ErrorRateByReadPosition post** | fgbio ${fgb_v} | shared (opt) | \`*.post.error_rate_by_read_position.txt\` | **bg with 19+20** |"
+
+    echo ""
+    echo "## MultiQC sections fed by this run"
+    echo ""
+    echo "| MultiQC section | Source files |"
+    echo "|-----------------|--------------|"
+    echo "| FastQC | \`*_fastqc.{html,zip}\` |"
+    echo "| Cutadapt | \`*.cutadapt.json\` |"
+    echo "| Picard HsMetrics | \`*.hs_metrics_{pre,post}.txt\` |"
+    echo "| Picard AlignmentSummaryMetrics | \`*.alignment_summary_metrics.txt\` |"
+    echo "| Picard InsertSizeMetrics | \`*.insert_size_metrics.txt\` |"
+    [[ "$PIPELINE_MODE" == "consensus" ]] && \
+        echo "| fgbio GroupByUmi family size | \`*.family_size_histogram.txt\` |"
+    [[ "$PIPELINE_MODE" == "dedup" ]] && \
+        echo "| Picard MarkDuplicates | \`*.markdup_metrics.txt\` |"
+    echo "| samtools flagstat | \`*.flagstat.txt\` |"
+    echo "| samtools idxstats | \`*.idxstats.txt\` |"
+    echo "| samtools stats | \`*.samtools_stats.txt\` |"
+    [[ "$DO_BQSR" == true ]] && \
+        echo "| GATK BQSR | \`*_bqsr_recal.table\` |"
+    [[ "$DO_ERROR_RATE" == true ]] && \
+        echo "| fgbio ErrorRateByReadPosition | \`*.{pre,post}.error_rate_by_read_position.txt\` |"
+
+    } > "$out"
+
+    log "[OK] Flowchart written: ${out}"
+}
+
+# ==============================================================================
 # PER-SAMPLE PROCESSING
 # ==============================================================================
 process_sample() {
@@ -558,10 +824,6 @@ process_sample() {
     _LAST_TOOLSET=""
     _BG_PIDS=(); _BG_NAMES=(); _BG_LOGS=()
 
-    # ── Thread allocation ──────────────────────────────────────────────────────
-    # PARALLEL_SAMPLES is 1 inside the subshell (set before fork) so EFF_THREADS
-    # = THREADS (already the per-sample allocation). Without this, the division
-    # would halve threads again (double-division bug, v1.6.0 fix).
     local EFF_THREADS=$(( THREADS / PARALLEL_SAMPLES ))
     EFF_THREADS=$(( EFF_THREADS < 1 ? 1 : EFF_THREADS ))
     local EFF_SORT=$(( EFF_THREADS / 2 ))
@@ -571,12 +833,19 @@ process_sample() {
 
     local TMP="${OUTPUT_DIR}/tmp/${SAMPLE}"
     local QC="${OUTPUT_DIR}/qc/${SAMPLE}"
-    local FINAL_BAM="${OUTPUT_DIR}/${SAMPLE}.final.bam"
     mkdir -p "$TMP" "$QC"
 
-    step "SAMPLE: ${SAMPLE}  [bwa=${EFF_THREADS}T  sort=${EFF_SORT}T  consensus=${EFF_CONSENSUS}T]"
+    # Mode-dependent final BAM name
+    local FINAL_BAM
+    if [[ "$PIPELINE_MODE" == "consensus" ]]; then
+        FINAL_BAM="${OUTPUT_DIR}/${SAMPLE}.consensus.bam"
+    else
+        FINAL_BAM="${OUTPUT_DIR}/${SAMPLE}.dedup.bam"
+    fi
 
-    # ── File paths ─────────────────────────────────────────────────────────────
+    step "SAMPLE: ${SAMPLE}  [mode=${PIPELINE_MODE}  bwa=${EFF_THREADS}T  sort=${EFF_SORT}T  consensus=${EFF_CONSENSUS}T]"
+
+    # -- File paths --
     local MERGED_R1="${TMP}/${SAMPLE}_R1.fastq.gz"
     local MERGED_R2="${TMP}/${SAMPLE}_R2.fastq.gz"
     local TRIMMED_R1="${TMP}/${SAMPLE}_trimmed_R1.fastq.gz"
@@ -589,6 +858,7 @@ process_sample() {
     local MERGED_BAM="${TMP}/${SAMPLE}_merged.bam"
     local RECAL_BAM="${TMP}/${SAMPLE}_recalibrated.bam"
     local PRE_CONS_BAM="$MERGED_BAM"
+    # consensus-mode paths
     local GROUPED_BAM="${TMP}/${SAMPLE}_grouped.bam"
     local CONS_UBAM="${TMP}/${SAMPLE}_consensus_unaligned.bam"
     local CONS_UBAM_QS="${TMP}/${SAMPLE}_consensus_unaligned_qs.bam"
@@ -596,14 +866,10 @@ process_sample() {
     local CONS_R2="${TMP}/${SAMPLE}_consensus_R2.fastq.gz"
     local CONS_ALIGNED="${TMP}/${SAMPLE}_consensus_aligned.bam"
     local CONS_MERGED="${TMP}/${SAMPLE}_consensus_merged.bam"
+    # dedup-mode paths
+    local DEDUP_BAM_TMP="${TMP}/${SAMPLE}_markdup.bam"
 
-    # ── picard shorthand ───────────────────────────────────────────────────────
-    # picard_common SUB_COMMAND [ARGS...]
-    # Calls picard with the sub-command first (required by picard 2.27.5), then
-    # user args, then TMP_DIR and VERBOSITY=WARNING appended at the end.
-    # VERBOSITY=WARNING (v1.6.0): suppresses INFO progress counters ("Processed
-    # N records", parameter dumps, "Executing as...") for large-sample log hygiene.
-    # Keeps WARNING messages (sort warnings, alignment issues, etc.).
+    # picard shorthand
     picard_common() {
         java -Xmx"${JAVA_MEM}" -jar "${EBROOTPICARD}/picard.jar" \
             "$@" TMP_DIR="${TMP}" VERBOSITY=WARNING
@@ -629,27 +895,24 @@ process_sample() {
     fi
 
     # --------------------------------------------------------------------------
-    # STEPS 02 + 03 -- FastQC (raw) [bg] + Cutadapt [fg] when --bg-qc
-    #   Both read MERGED_R1/R2 read-only; write to separate locations.
+    # STEPS 02 + 03 -- FastQC (raw) [bg] + Cutadapt [fg]
     # --------------------------------------------------------------------------
     local need02=true need03=true
     ckpt_done "$SAMPLE" "02_fastqc_raw" && need02=false || true
-    ckpt_done "$SAMPLE" "03_cutadapt"  && need03=false || true
+    ckpt_done "$SAMPLE" "03_cutadapt"   && need03=false || true
 
     if [[ "$DO_BG_QC" == true && "$need02" == true && "$need03" == true ]]; then
-        step "[${SAMPLE}] Steps 02+03 -- FastQC (raw) [background] + Cutadapt [foreground]"
+        step "[${SAMPLE}] Steps 02+03 -- FastQC raw [bg] + Cutadapt [fg]"
         activate_tools fastqc
         local bg02_log="${TMP}/bg_02_fastqc.log"
-        bg_submit "FastQC raw [background]" "$bg02_log" \
+        bg_submit "FastQC raw" "$bg02_log" \
             fastqc --quiet --threads 2 --outdir "$QC" "$MERGED_R1" "$MERGED_R2"
 
         activate_tools cutadapt
         log "  R1 adapter: ${ADAPTER_R1}  |  R2 adapter: ${ADAPTER_R2}"
-        log "  Quality cutoff: ${CUTADAPT_QUALITY}  |  Min length: ${CUTADAPT_MIN_LENGTH}"
-        log "  Cutadapt cores: ${EFF_THREADS}"
+        log "  Quality: ${CUTADAPT_QUALITY}  |  Min length: ${CUTADAPT_MIN_LENGTH}  |  Cores: ${EFF_THREADS}"
         run_tool "cutadapt" \
-            cutadapt \
-                -a "${ADAPTER_R1}" -A "${ADAPTER_R2}" \
+            cutadapt -a "${ADAPTER_R1}" -A "${ADAPTER_R2}" \
                 --quality-cutoff "${CUTADAPT_QUALITY}" \
                 --minimum-length "${CUTADAPT_MIN_LENGTH}" \
                 --cores "${EFF_THREADS}" \
@@ -662,7 +925,6 @@ process_sample() {
         if bg_wait_all --nonfatal; then ckpt_mark "$SAMPLE" "02_fastqc_raw"
         else warn "[${SAMPLE}] FastQC raw failed -- will retry on re-run"; fi
         do_intermediate_cleanup "step 02+03" "$MERGED_R1" "$MERGED_R2"
-
     else
         if [[ "$need02" == true ]]; then
             step "[${SAMPLE}] Step 02 -- FastQC (raw)"
@@ -677,8 +939,7 @@ process_sample() {
             activate_tools cutadapt
             log "  Cutadapt cores: ${EFF_THREADS}"
             run_tool "cutadapt" \
-                cutadapt \
-                    -a "${ADAPTER_R1}" -A "${ADAPTER_R2}" \
+                cutadapt -a "${ADAPTER_R1}" -A "${ADAPTER_R2}" \
                     --quality-cutoff "${CUTADAPT_QUALITY}" \
                     --minimum-length "${CUTADAPT_MIN_LENGTH}" \
                     --cores "${EFF_THREADS}" \
@@ -692,21 +953,17 @@ process_sample() {
     fi
 
     # --------------------------------------------------------------------------
-    # STEPS 04 + 05 -- FastQC (trimmed) [bg] + FastqToSam [fg] when --bg-qc
-    #   Both read TRIMMED_R1/R2 read-only; write to separate locations.
-    #   bg_wait_all before cleanup of TRIMMED files ensures FastQC finishes
-    #   reading before those files are removed.
+    # STEPS 04 + 05 -- FastQC (trimmed) [bg] + FastqToSam [fg]
     # --------------------------------------------------------------------------
-    local need04=true
+    local need04=true need05=true
     ckpt_done "$SAMPLE" "04_fastqc_trimmed" && need04=false || true
-    local need05=true
-    ckpt_done "$SAMPLE" "05_fastq_to_ubam" && need05=false || true
+    ckpt_done "$SAMPLE" "05_fastq_to_ubam"  && need05=false || true
 
     if [[ "$DO_BG_QC" == true && "$need04" == true && "$need05" == true ]]; then
-        step "[${SAMPLE}] Steps 04+05 -- FastQC (trimmed) [background] + FastqToSam [foreground]"
+        step "[${SAMPLE}] Steps 04+05 -- FastQC trimmed [bg] + FastqToSam [fg]"
         activate_tools fastqc
         local bg04_log="${TMP}/bg_04_fastqc.log"
-        bg_submit "FastQC trimmed [background]" "$bg04_log" \
+        bg_submit "FastQC trimmed" "$bg04_log" \
             fastqc --quiet --threads 2 --outdir "$QC" "$TRIMMED_R1" "$TRIMMED_R2"
 
         activate_tools picard
@@ -718,11 +975,9 @@ process_sample() {
         check_output "$UBAM" "unaligned BAM"
         ckpt_mark "$SAMPLE" "05_fastq_to_ubam"
 
-        # Wait for FastQC before potentially removing trimmed files
         if bg_wait_all --nonfatal; then ckpt_mark "$SAMPLE" "04_fastqc_trimmed"
         else warn "[${SAMPLE}] FastQC trimmed failed -- will retry on re-run"; fi
         do_intermediate_cleanup "step 04+05" "$TRIMMED_R1" "$TRIMMED_R2"
-
     else
         if [[ "$need04" == true ]]; then
             step "[${SAMPLE}] Step 04 -- FastQC (trimmed)"
@@ -748,7 +1003,6 @@ process_sample() {
 
     # --------------------------------------------------------------------------
     # STEP 06 -- fgbio CopyUmiFromReadName -> RX tag
-    # --log-level Warning: suppresses "processed N records" INFO lines.
     # --------------------------------------------------------------------------
     step "[${SAMPLE}] Step 06 -- fgbio CopyUmiFromReadName"
     if ckpt_done "$SAMPLE" "06_copy_umi"; then log "Step 06 already done, skipping"
@@ -772,7 +1026,6 @@ process_sample() {
 
     # --------------------------------------------------------------------------
     # STEP 07 -- picard SamToFastq -> R1 + R2 (non-interleaved)
-    # Non-interleaved: avoids bwa -p zero-CIGAR parser edge case.
     # --------------------------------------------------------------------------
     step "[${SAMPLE}] Step 07 -- picard SamToFastq (R1 + R2)"
     if ckpt_done "$SAMPLE" "07_ubam_to_fastq"; then log "Step 07 already done, skipping"
@@ -788,11 +1041,6 @@ process_sample() {
 
     # --------------------------------------------------------------------------
     # STEP 08 -- bwa mem -Y -K + samtools sort
-    # -Y: soft-clip supplementary (required for MergeBamAlignment)
-    # -K: 100 Mbp chunks, prevents bwa 0.7.17 [E::aux_parse] batch boundary bug
-    # bwa [M:: lines filtered: mem_pestat, mem_process_seqs, bwa_idx_load
-    # No samtools index: MergeBamAlignment doesn't need it; creates index via
-    # CREATE_INDEX=true on its output.
     # --------------------------------------------------------------------------
     step "[${SAMPLE}] Step 08 -- bwa mem + samtools sort"
     if ckpt_done "$SAMPLE" "08_align"; then log "Step 08 already done, skipping"
@@ -806,14 +1054,39 @@ process_sample() {
             2> >(grep -Ev "^\[M::" >> "${LOGFILE}") \
         | samtools sort -@ "${EFF_SORT}" -T "${TMP}/samtools_sort" \
             -o "${ALIGNED_BAM}" - 2>> "${LOGFILE}" \
-        || die "[${SAMPLE}] bwa mem | samtools sort failed -- see log: ${LOGFILE}"
+        || die "[${SAMPLE}] bwa mem | samtools sort failed"
         check_output "$ALIGNED_BAM" "aligned BAM"
         ckpt_mark "$SAMPLE" "08_align"
         do_intermediate_cleanup "step 08" "$ALIGN_R1" "$ALIGN_R2"
     fi
 
     # --------------------------------------------------------------------------
-    # STEP 09 -- picard MergeBamAlignment (pre-consensus)
+    # STEP 08b -- samtools stats [always background during step 09]
+    # Reads ALIGNED_BAM (read-only), writes to separate QC file.
+    # MergeBamAlignment is slow; stats is fast — always worth overlapping.
+    # Output: {SAMPLE}.samtools_stats.txt -> MultiQC samtools section.
+    # --------------------------------------------------------------------------
+    local need08b=true
+    ckpt_done "$SAMPLE" "08b_samtools_stats" && need08b=false || true
+    if [[ "$need08b" == true ]]; then
+        ckpt_clear "$SAMPLE" "08b_samtools_stats"
+        activate_tools samtools
+        local bg08b_log="${TMP}/bg_08b_stats.log"
+        local _sam_stats_out="${QC}/${SAMPLE}.samtools_stats.txt"
+        log "  -> samtools stats [background]"
+        ( set -euo pipefail
+          module purge 2>/dev/null || true
+          module load "$MOD_SAMTOOLS"
+          samtools stats "${ALIGNED_BAM}" > "${_sam_stats_out}"
+        ) >> "$bg08b_log" 2>&1 &
+        _BG_PIDS+=($!); _BG_NAMES+=("samtools stats"); _BG_LOGS+=("$bg08b_log")
+    else
+        log "[${SAMPLE}] Step 08b (samtools stats) -- already done"
+    fi
+
+    # --------------------------------------------------------------------------
+    # STEP 09 -- picard MergeBamAlignment (pre-consensus / pre-dedup)
+    # [fg while samtools stats runs in background from step 08b]
     # --------------------------------------------------------------------------
     step "[${SAMPLE}] Step 09 -- picard MergeBamAlignment (pre-consensus)"
     if ckpt_done "$SAMPLE" "09_merge_bam"; then log "Step 09 already done, skipping"
@@ -830,6 +1103,17 @@ process_sample() {
         check_output "$MERGED_BAM" "merged BAM"
         ckpt_mark "$SAMPLE" "09_merge_bam"
         do_intermediate_cleanup "step 09" "$UBAM_UMI" "$ALIGNED_BAM"
+    fi
+
+    # Wait for samtools stats background job (08b)
+    if [[ "$need08b" == true ]]; then
+        if bg_wait_all --nonfatal; then
+            check_output "${QC}/${SAMPLE}.samtools_stats.txt" "samtools stats"
+            ckpt_mark "$SAMPLE" "08b_samtools_stats"
+        else
+            warn "[${SAMPLE}] samtools stats failed (step 08b) -- will retry on re-run"
+        fi
+        _BG_PIDS=(); _BG_NAMES=(); _BG_LOGS=()
     fi
 
     # --------------------------------------------------------------------------
@@ -854,6 +1138,8 @@ process_sample() {
                     -I "${MERGED_BAM}" -R "${REFERENCE}" \
                     --bqsr-recal-file "${RECAL_TABLE}" -O "${RECAL_BAM}"
             check_output "$RECAL_BAM" "recalibrated BAM"
+            # Copy BQSR table to QC dir for MultiQC
+            cp "${RECAL_TABLE}" "${QC}/${SAMPLE}_bqsr_recal.table" 2>/dev/null || true
             activate_tools samtools
             run_tool "samtools index (recal)" samtools index "${RECAL_BAM}"
             PRE_CONS_BAM="$RECAL_BAM"
@@ -866,22 +1152,53 @@ process_sample() {
     fi
 
     # --------------------------------------------------------------------------
-    # STEPS 11 + 12 + 13 -- Metrics [bg] + GroupReadsByUmi [fg]  (--bg-qc)
-    # All three steps read PRE_CONS_BAM read-only; no write conflicts.
-    # The background subshell inherits PATH/EBROOTPICARD from activate_tools
-    # picard called just before the fork.
+    # STEPS 11 + 12 + [12b] + 13/13D
+    #
+    # Shared background group: CollectHsMetrics pre (11), AlignmentSummary +
+    # InsertSize (12), and optionally ErrorRateByReadPosition pre (12b).
+    # All three read PRE_CONS_BAM read-only; write to separate QC files.
+    #
+    # Foreground:
+    #   consensus mode -> step 13: fgbio GroupReadsByUmi
+    #   dedup mode     -> step 13D: picard MarkDuplicates (UMI-aware)
+    #
+    # When --bg-qc:   11+12+(12b) background, fg step runs in parallel.
+    # When no --bg-qc: 11, 12, (12b) sequential, then fg step.
     # --------------------------------------------------------------------------
-    local need11=true need12=true need13=true
+    local need11=true need12=true need12b=false need13=true
     ckpt_done "$SAMPLE" "11_hs_metrics_pre" && need11=false || true
     ckpt_done "$SAMPLE" "12_aln_metrics"    && need12=false || true
-    ckpt_done "$SAMPLE" "13_group_umi"      && need13=false || true
+    if [[ "$DO_ERROR_RATE" == true ]]; then
+        need12b=true
+        ckpt_done "$SAMPLE" "12b_error_rate_pre" && need12b=false || true
+    fi
+    if [[ "$PIPELINE_MODE" == "consensus" ]]; then
+        ckpt_done "$SAMPLE" "13_group_umi" && need13=false || true
+    else
+        ckpt_done "$SAMPLE" "13D_markdup"  && need13=false || true
+    fi
 
-    if [[ "$DO_BG_QC" == true && ( "$need11" == true || "$need12" == true ) && "$need13" == true ]]; then
-        step "[${SAMPLE}] Steps 11+12+13 -- Metrics [background] + GroupReadsByUmi [foreground]"
+    # Determine whether to use background overlap for metrics
+    local use_bg_metrics=false
+    if [[ "$DO_BG_QC" == true && "$need13" == true \
+          && ( "$need11" == true || "$need12" == true \
+               || ( "$DO_ERROR_RATE" == true && "$need12b" == true ) ) ]]; then
+        use_bg_metrics=true
+    fi
+
+    if [[ "$use_bg_metrics" == true ]]; then
+        # --- BG MODE ---
+        local bg_steps_label="11+12"
+        [[ "$DO_ERROR_RATE" == true && "$need12b" == true ]] && bg_steps_label+=" +12b"
+        local fg_step_label
+        [[ "$PIPELINE_MODE" == "consensus" ]] && fg_step_label="13" || fg_step_label="13D"
+        step "[${SAMPLE}] Steps ${bg_steps_label}+${fg_step_label} -- Metrics [bg] + ${PIPELINE_MODE^^} step [fg]"
+
         activate_tools picard
         local EBR_PICARD="$EBROOTPICARD"
         local bg1112_log="${TMP}/bg_metrics.log"
 
+        # Start metrics background subshell
         (
             set -euo pipefail
             _LAST_TOOLSET="picard"
@@ -903,53 +1220,113 @@ process_sample() {
                     O="${QC}/${SAMPLE}.alignment_summary_metrics.txt" \
                     R="${REFERENCE}" VALIDATION_STRINGENCY=LENIENT \
                     TMP_DIR="${TMP}" VERBOSITY=WARNING
-
-                local r_ok=false
-                load_r_module && r_ok=true
+                load_r_module || true
                 java -Xmx"${JAVA_MEM}" -jar "${EBR_PICARD}/picard.jar" \
                     CollectInsertSizeMetrics \
                     I="${PRE_CONS_BAM}" \
                     O="${QC}/${SAMPLE}.insert_size_metrics.txt" \
                     H="${QC}/${SAMPLE}.insert_size_histogram.pdf" \
-                    TMP_DIR="${TMP}" VERBOSITY=WARNING 2>&1 || {
-                    printf "[WARN] InsertSizeMetrics failed (R: %s)\n" "$r_ok"
-                }
+                    TMP_DIR="${TMP}" VERBOSITY=WARNING 2>&1 || \
+                    printf "[WARN] InsertSizeMetrics non-fatal failure\n"
             fi
         ) >> "$bg1112_log" 2>&1 &
-        local bg1112_pid=$!
-        _BG_PIDS+=("$bg1112_pid"); _BG_NAMES+=("Metrics bg"); _BG_LOGS+=("$bg1112_log")
+        _BG_PIDS+=($!); _BG_NAMES+=("Metrics 11+12"); _BG_LOGS+=("$bg1112_log")
 
-        activate_tools fgbio
-        run_tool "GroupReadsByUmi" \
-            fgbio --tmp-dir="${TMP}" --compression=1 --log-level=Warning \
-                GroupReadsByUmi \
-                --strategy=paired --input="${PRE_CONS_BAM}" \
-                --output="${GROUPED_BAM}" --raw-tag=RX \
-                --min-map-q="${GROUP_MIN_MAPQ}" --edits="${GROUP_EDITS}" \
-                --family-size-histogram="${QC}/${SAMPLE}.family_size_histogram.txt"
-        check_output "$GROUPED_BAM" "grouped BAM"
-        ckpt_mark "$SAMPLE" "13_group_umi"
+        # Start ErrorRateByReadPosition pre background subshell (if enabled)
+        if [[ "$DO_ERROR_RATE" == true && "$need12b" == true ]]; then
+            ckpt_clear "$SAMPLE" "12b_error_rate_pre"
+            local bg12b_log="${TMP}/bg_12b_errrate.log"
+            local _errpre_args=()
+            for _v in "${SNP_VCF_LIST[@]}"; do _errpre_args+=("--variants" "$_v"); done
+            log "  -> ErrorRateByReadPosition pre [background]"
+            ( set -euo pipefail
+              module purge 2>/dev/null || true
+              module load "$MOD_FGBIO"
+              fgbio --tmp-dir="${TMP}" --log-level=Warning \
+                  ErrorRateByReadPosition \
+                  --input="${PRE_CONS_BAM}" \
+                  --output="${QC}/${SAMPLE}.pre" \
+                  --ref="${REFERENCE}" \
+                  "${_errpre_args[@]}" \
+                  --intervals="${TARGET_BED}"
+            ) >> "$bg12b_log" 2>&1 &
+            _BG_PIDS+=($!); _BG_NAMES+=("ErrorRateByReadPosition pre"); _BG_LOGS+=("$bg12b_log")
+        fi
 
-        if wait "$bg1112_pid"; then
-            [[ -f "$bg1112_log" ]] && { cat "$bg1112_log" >> "${LOGFILE}"; rm -f "$bg1112_log"; }
+        # --- Foreground step (mode-dependent) ---
+        if [[ "$PIPELINE_MODE" == "consensus" ]]; then
+            # Step 13: GroupReadsByUmi
+            ckpt_clear "$SAMPLE" "13_group_umi"
+            activate_tools fgbio
+            log "  -> GroupReadsByUmi (strategy=paired, min-map-q=${GROUP_MIN_MAPQ}, edits=${GROUP_EDITS})"
+            run_tool "GroupReadsByUmi" \
+                fgbio --tmp-dir="${TMP}" --compression=1 --log-level=Warning \
+                    GroupReadsByUmi \
+                    --strategy=paired --input="${PRE_CONS_BAM}" \
+                    --output="${GROUPED_BAM}" --raw-tag=RX \
+                    --min-map-q="${GROUP_MIN_MAPQ}" --edits="${GROUP_EDITS}" \
+                    --family-size-histogram="${QC}/${SAMPLE}.family_size_histogram.txt"
+            check_output "$GROUPED_BAM" "grouped BAM"
+        else
+            # Step 13D: picard MarkDuplicates (UMI-aware, duplex)
+            # BARCODE_TAG=RX: reads UMI from fgbio CopyUmiFromReadName RX tag
+            # DUPLEX_UMI=true: treats UMI as duplex pair (handles '+' separator)
+            ckpt_clear "$SAMPLE" "13D_markdup"
+            activate_tools picard
+            log "  -> MarkDuplicates (BARCODE_TAG=RX, DUPLEX_UMI=true)"
+            run_tool "MarkDuplicates (UMI-aware)" \
+                picard_common MarkDuplicates \
+                    I="${PRE_CONS_BAM}" O="${DEDUP_BAM_TMP}" \
+                    M="${QC}/${SAMPLE}.markdup_metrics.txt" \
+                    BARCODE_TAG=RX DUPLEX_UMI=true CREATE_INDEX=true
+            check_output "$DEDUP_BAM_TMP" "UMI-deduplicated BAM"
+        fi
+
+        # Wait for background metrics group, then mark checkpoints
+        if bg_wait_all --nonfatal; then
             [[ "$need11" == true ]] && {
-                check_output "${QC}/${SAMPLE}.hs_metrics_pre.txt" "pre-consensus HsMetrics"
+                check_output "${QC}/${SAMPLE}.hs_metrics_pre.txt" "pre HsMetrics"
                 ckpt_mark "$SAMPLE" "11_hs_metrics_pre"
             }
             [[ "$need12" == true ]] && ckpt_mark "$SAMPLE" "12_aln_metrics"
-            log "  [OK] Metrics [background done]"
+            if [[ "$DO_ERROR_RATE" == true && "$need12b" == true ]]; then
+                check_output "${QC}/${SAMPLE}.pre.error_rate_by_read_position.txt" \
+                             "ErrorRateByReadPosition pre"
+                ckpt_mark "$SAMPLE" "12b_error_rate_pre"
+            fi
+            log "  [OK] Background metrics (steps 11+12${DO_ERROR_RATE:++12b}) done"
         else
-            [[ -f "$bg1112_log" ]] && { cat "$bg1112_log" >> "${LOGFILE}"; rm -f "$bg1112_log"; }
-            warn "[${SAMPLE}] Background metrics failed -- will retry on re-run"
+            warn "[${SAMPLE}] Background metrics (steps 11+12) failed -- will retry on re-run"
         fi
         _BG_PIDS=(); _BG_NAMES=(); _BG_LOGS=()
 
+        # Mark step 13 / 13D checkpoint
+        if [[ "$PIPELINE_MODE" == "consensus" ]]; then
+            ckpt_mark "$SAMPLE" "13_group_umi"
+        else
+            # Finalise dedup BAM: move from TMP to output dir
+            mv "${DEDUP_BAM_TMP}" "${FINAL_BAM}"
+            # Picard CREATE_INDEX=true produces TMP/${SAMPLE}_markdup.bai
+            local _dedup_idx="${TMP}/${SAMPLE}_markdup.bai"
+            if [[ -f "$_dedup_idx" ]]; then
+                mv "$_dedup_idx" "${FINAL_BAM%.bam}.bai"
+            else
+                activate_tools samtools
+                run_tool "samtools index (dedup final)" samtools index "${FINAL_BAM}"
+            fi
+            check_output "$FINAL_BAM" "deduplicated final BAM"
+            ckpt_mark "$SAMPLE" "13D_markdup"
+            do_intermediate_cleanup "step 13D" "$PRE_CONS_BAM"
+        fi
+
     else
+        # --- SEQUENTIAL MODE ---
+        # Step 11
         if [[ "$need11" == true ]]; then
-            step "[${SAMPLE}] Step 11 -- picard CollectHsMetrics (pre-consensus)"
+            step "[${SAMPLE}] Step 11 -- picard CollectHsMetrics (pre)"
             ckpt_clear "$SAMPLE" "11_hs_metrics_pre"
             activate_tools picard
-            run_tool "CollectHsMetrics (pre-consensus)" \
+            run_tool "CollectHsMetrics (pre)" \
                 picard_common CollectHsMetrics \
                     I="${PRE_CONS_BAM}" O="${QC}/${SAMPLE}.hs_metrics_pre.txt" \
                     R="${REFERENCE}" \
@@ -961,6 +1338,7 @@ process_sample() {
             ckpt_mark "$SAMPLE" "11_hs_metrics_pre"
         else log "[${SAMPLE}] Step 11 -- already done"; fi
 
+        # Step 12
         if [[ "$need12" == true ]]; then
             step "[${SAMPLE}] Step 12 -- picard AlignmentSummary + InsertSize"
             ckpt_clear "$SAMPLE" "12_aln_metrics"
@@ -987,187 +1365,241 @@ process_sample() {
             ckpt_mark "$SAMPLE" "12_aln_metrics"
         else log "[${SAMPLE}] Step 12 -- already done"; fi
 
-        if [[ "$need13" == true ]]; then
-            step "[${SAMPLE}] Step 13 -- fgbio GroupReadsByUmi"
-            ckpt_clear "$SAMPLE" "13_group_umi"
+        # Step 12b: ErrorRateByReadPosition pre (sequential)
+        if [[ "$DO_ERROR_RATE" == true && "$need12b" == true ]]; then
+            step "[${SAMPLE}] Step 12b -- fgbio ErrorRateByReadPosition (pre)"
+            ckpt_clear "$SAMPLE" "12b_error_rate_pre"
             activate_tools fgbio
-            run_tool "GroupReadsByUmi" \
+            local _errpre_args_seq=()
+            for _v in "${SNP_VCF_LIST[@]}"; do _errpre_args_seq+=("--variants" "$_v"); done
+            run_tool "ErrorRateByReadPosition pre" \
+                fgbio --tmp-dir="${TMP}" --log-level=Warning \
+                    ErrorRateByReadPosition \
+                    --input="${PRE_CONS_BAM}" \
+                    --output="${QC}/${SAMPLE}.pre" \
+                    --ref="${REFERENCE}" \
+                    "${_errpre_args_seq[@]}" \
+                    --intervals="${TARGET_BED}"
+            check_output "${QC}/${SAMPLE}.pre.error_rate_by_read_position.txt" \
+                         "ErrorRateByReadPosition pre"
+            ckpt_mark "$SAMPLE" "12b_error_rate_pre"
+        elif [[ "$DO_ERROR_RATE" == true ]]; then
+            log "[${SAMPLE}] Step 12b -- already done"
+        fi
+
+        # Step 13 (consensus) or 13D (dedup)
+        if [[ "$PIPELINE_MODE" == "consensus" ]]; then
+            if [[ "$need13" == true ]]; then
+                step "[${SAMPLE}] Step 13 -- fgbio GroupReadsByUmi"
+                ckpt_clear "$SAMPLE" "13_group_umi"
+                activate_tools fgbio
+                run_tool "GroupReadsByUmi" \
+                    fgbio --tmp-dir="${TMP}" --compression=1 --log-level=Warning \
+                        GroupReadsByUmi \
+                        --strategy=paired --input="${PRE_CONS_BAM}" \
+                        --output="${GROUPED_BAM}" --raw-tag=RX \
+                        --min-map-q="${GROUP_MIN_MAPQ}" --edits="${GROUP_EDITS}" \
+                        --family-size-histogram="${QC}/${SAMPLE}.family_size_histogram.txt"
+                check_output "$GROUPED_BAM" "grouped BAM"
+                ckpt_mark "$SAMPLE" "13_group_umi"
+            else log "[${SAMPLE}] Step 13 -- already done"; fi
+        else
+            if [[ "$need13" == true ]]; then
+                step "[${SAMPLE}] Step 13D -- picard MarkDuplicates (UMI-aware, duplex)"
+                ckpt_clear "$SAMPLE" "13D_markdup"
+                activate_tools picard
+                run_tool "MarkDuplicates (UMI-aware)" \
+                    picard_common MarkDuplicates \
+                        I="${PRE_CONS_BAM}" O="${DEDUP_BAM_TMP}" \
+                        M="${QC}/${SAMPLE}.markdup_metrics.txt" \
+                        BARCODE_TAG=RX DUPLEX_UMI=true CREATE_INDEX=true
+                check_output "$DEDUP_BAM_TMP" "UMI-deduplicated BAM"
+                mv "${DEDUP_BAM_TMP}" "${FINAL_BAM}"
+                local _dedup_idx2="${TMP}/${SAMPLE}_markdup.bai"
+                if [[ -f "$_dedup_idx2" ]]; then
+                    mv "$_dedup_idx2" "${FINAL_BAM%.bam}.bai"
+                else
+                    activate_tools samtools
+                    run_tool "samtools index (dedup)" samtools index "${FINAL_BAM}"
+                fi
+                check_output "$FINAL_BAM" "deduplicated final BAM"
+                ckpt_mark "$SAMPLE" "13D_markdup"
+                do_intermediate_cleanup "step 13D" "$PRE_CONS_BAM"
+            else log "[${SAMPLE}] Step 13D -- already done"; fi
+        fi
+    fi # end sequential/bg mode
+
+    # ==========================================================================
+    # CONSENSUS MODE ONLY: steps 14-18
+    # ==========================================================================
+    if [[ "$PIPELINE_MODE" == "consensus" ]]; then
+
+        # -----------------------------------------------------------------------
+        # STEP 14 -- fgbio CallDuplexConsensusReads + picard SortSam (queryname)
+        # -----------------------------------------------------------------------
+        step "[${SAMPLE}] Step 14 -- fgbio CallDuplexConsensusReads + SortSam"
+        if ckpt_done "$SAMPLE" "14_call_consensus"; then log "Step 14 already done, skipping"
+        else
+            ckpt_clear "$SAMPLE" "14_call_consensus"
+            activate_tools fgbio
+
+            local -a min_reads_args=()
+            local _mr
+            IFS=' ' read -ra _mr_vals <<< "$MIN_READS"
+            for _mr in "${_mr_vals[@]}"; do min_reads_args+=(--min-reads "$_mr"); done
+
+            log "  min-reads: ${MIN_READS}  |  error-rate-pre: ${ERROR_RATE_PRE_UMI}  |  post: ${ERROR_RATE_POST_UMI}  |  threads: ${EFF_CONSENSUS}"
+            run_tool "CallDuplexConsensusReads" \
                 fgbio --tmp-dir="${TMP}" --compression=1 --log-level=Warning \
-                    GroupReadsByUmi \
-                    --strategy=paired --input="${PRE_CONS_BAM}" \
-                    --output="${GROUPED_BAM}" --raw-tag=RX \
-                    --min-map-q="${GROUP_MIN_MAPQ}" --edits="${GROUP_EDITS}" \
-                    --family-size-histogram="${QC}/${SAMPLE}.family_size_histogram.txt"
-            check_output "$GROUPED_BAM" "grouped BAM"
-            ckpt_mark "$SAMPLE" "13_group_umi"
-        else log "[${SAMPLE}] Step 13 -- already done"; fi
-    fi
+                    CallDuplexConsensusReads \
+                    --input="${GROUPED_BAM}" --output="${CONS_UBAM}" \
+                    --error-rate-pre-umi="${ERROR_RATE_PRE_UMI}" \
+                    --error-rate-post-umi="${ERROR_RATE_POST_UMI}" \
+                    --min-input-base-quality="${MIN_BASE_QUALITY}" \
+                    --threads="${EFF_CONSENSUS}" \
+                    "${min_reads_args[@]}"
+            check_output "$CONS_UBAM" "consensus unaligned BAM"
 
-    # --------------------------------------------------------------------------
-    # STEP 14 -- fgbio CallDuplexConsensusReads + picard SortSam (queryname)
+            activate_tools picard
+            run_tool "SortSam (consensus, queryname)" \
+                picard_common SortSam I="${CONS_UBAM}" O="${CONS_UBAM_QS}" SO=queryname
+            check_output "$CONS_UBAM_QS" "queryname-sorted consensus unaligned BAM"
+
+            ckpt_mark "$SAMPLE" "14_call_consensus"
+            do_intermediate_cleanup "step 14" "$CONS_UBAM" "$GROUPED_BAM" "$PRE_CONS_BAM"
+        fi
+
+        # Empty consensus guard
+        activate_tools samtools
+        local cons_count
+        cons_count=$(samtools view -c "${CONS_UBAM_QS}" 2>>"${LOGFILE}") || cons_count=0
+        if [[ "$cons_count" -eq 0 ]]; then
+            warn "[${SAMPLE}] 0 consensus reads produced. Expected for low-depth data."
+            warn "[${SAMPLE}] Skipping steps 15-21. Tip: use --min-reads '1 1 1' for toy data."
+            return 0
+        fi
+        log "[${SAMPLE}] Consensus reads to align: ${cons_count}"
+
+        # -----------------------------------------------------------------------
+        # STEP 15 -- picard SamToFastq (consensus)
+        # -----------------------------------------------------------------------
+        step "[${SAMPLE}] Step 15 -- picard SamToFastq (consensus R1 + R2)"
+        if ckpt_done "$SAMPLE" "15_consensus_to_fastq"; then log "Step 15 already done, skipping"
+        else
+            ckpt_clear "$SAMPLE" "15_consensus_to_fastq"
+            activate_tools picard
+            run_tool "SamToFastq (consensus)" \
+                picard_common SamToFastq \
+                    I="${CONS_UBAM_QS}" F="${CONS_R1}" F2="${CONS_R2}" \
+                    INCLUDE_NON_PF_READS=true
+            check_output "$CONS_R1" "consensus R1 FASTQ"
+            ckpt_mark "$SAMPLE" "15_consensus_to_fastq"
+        fi
+
+        # -----------------------------------------------------------------------
+        # STEP 16 -- bwa mem -Y -K (consensus) + samtools sort
+        # -----------------------------------------------------------------------
+        step "[${SAMPLE}] Step 16 -- bwa mem (consensus) + samtools sort"
+        if ckpt_done "$SAMPLE" "16_align_consensus"; then log "Step 16 already done, skipping"
+        else
+            ckpt_clear "$SAMPLE" "16_align_consensus"
+            activate_tools bwa
+            log "[${SAMPLE}] Aligning consensus (bwa mem -Y -K ${BWA_CHUNK} -t ${EFF_THREADS})..."
+            bwa mem -Y -K "${BWA_CHUNK}" -t "${EFF_THREADS}" \
+                "${REFERENCE}" "${CONS_R1}" "${CONS_R2}" \
+                2> >(grep -Ev "^\[M::" >> "${LOGFILE}") \
+            | samtools sort -@ "${EFF_SORT}" -T "${TMP}/samtools_sort_cons" \
+                -o "${CONS_ALIGNED}" - 2>> "${LOGFILE}" \
+            || die "[${SAMPLE}] bwa mem (consensus) | samtools sort failed"
+            check_output "$CONS_ALIGNED" "consensus aligned BAM"
+            ckpt_mark "$SAMPLE" "16_align_consensus"
+            do_intermediate_cleanup "step 16" "$CONS_R1" "$CONS_R2"
+        fi
+
+        # -----------------------------------------------------------------------
+        # STEP 17 -- picard MergeBamAlignment (consensus)
+        # -----------------------------------------------------------------------
+        step "[${SAMPLE}] Step 17 -- picard MergeBamAlignment (consensus)"
+        if ckpt_done "$SAMPLE" "17_merge_consensus"; then log "Step 17 already done, skipping"
+        else
+            ckpt_clear "$SAMPLE" "17_merge_consensus"
+            activate_tools picard
+            run_tool "MergeBamAlignment (consensus)" \
+                picard_common MergeBamAlignment \
+                    VALIDATION_STRINGENCY=SILENT \
+                    UNMAPPED="${CONS_UBAM_QS}" ALIGNED="${CONS_ALIGNED}" \
+                    O="${CONS_MERGED}" R="${REFERENCE}" \
+                    CLIP_ADAPTERS=false CREATE_INDEX=true \
+                    EXPECTED_ORIENTATIONS=FR MAX_GAPS=-1 \
+                    SORT_ORDER=coordinate ALIGNER_PROPER_PAIR_FLAGS=false \
+                    ATTRIBUTES_TO_RETAIN=X0 \
+                    ATTRIBUTES_TO_RETAIN=ZS ATTRIBUTES_TO_RETAIN=ZI \
+                    ATTRIBUTES_TO_RETAIN=ZM ATTRIBUTES_TO_RETAIN=ZC \
+                    ATTRIBUTES_TO_RETAIN=ZN \
+                    ATTRIBUTES_TO_RETAIN=ad ATTRIBUTES_TO_RETAIN=bd \
+                    ATTRIBUTES_TO_RETAIN=cd \
+                    ATTRIBUTES_TO_RETAIN=ae ATTRIBUTES_TO_RETAIN=be \
+                    ATTRIBUTES_TO_RETAIN=ce
+            check_output "$CONS_MERGED" "consensus merged BAM"
+            ckpt_mark "$SAMPLE" "17_merge_consensus"
+            do_intermediate_cleanup "step 17" "$CONS_UBAM_QS" "$CONS_ALIGNED"
+        fi
+
+        # -----------------------------------------------------------------------
+        # STEP 18 -- picard AddOrReplaceReadGroups -> final consensus BAM
+        # -----------------------------------------------------------------------
+        step "[${SAMPLE}] Step 18 -- picard AddOrReplaceReadGroups -> ${FINAL_BAM}"
+        if ckpt_done "$SAMPLE" "18_read_groups"; then log "Step 18 already done, skipping"
+        else
+            ckpt_clear "$SAMPLE" "18_read_groups"
+            activate_tools picard
+            run_tool "AddOrReplaceReadGroups" \
+                picard_common AddOrReplaceReadGroups \
+                    I="${CONS_MERGED}" O="${FINAL_BAM}" \
+                    RGID="${SAMPLE}" RGLB="lib_${SAMPLE}" \
+                    RGPL=ILLUMINA RGSM="${SAMPLE}" RGPU=NA \
+                    CREATE_INDEX=true
+            check_output "$FINAL_BAM" "final consensus BAM"
+            ckpt_mark "$SAMPLE" "18_read_groups"
+            do_intermediate_cleanup "step 18" "$CONS_MERGED"
+        fi
+
+    fi # end consensus-only steps 14-18
+
+    # ==========================================================================
+    # STEPS 19 + 20 + [21] -- Post-final metrics [ALWAYS PARALLEL]
     #
-    # QueryName sort (v1.4.0 fix): fgbio emits TemplateCoordinate order; numeric
-    # read names (lib:297, lib:1000009) sort DIFFERENTLY lexicographically vs
-    # numerically ("1000009"<"297" because '1'<'2' in ASCII). picard
-    # MergeBamAlignment sorts ALIGNED lexicographically and iterates it
-    # synchronously with UNMAPPED; without SortSam the iterators fall out of
-    # sync -> "Aligned record iterator is behind unmapped reads" crash.
-    # --------------------------------------------------------------------------
-    step "[${SAMPLE}] Step 14 -- fgbio CallDuplexConsensusReads + SortSam"
-    if ckpt_done "$SAMPLE" "14_call_consensus"; then log "Step 14 already done, skipping"
-    else
-        ckpt_clear "$SAMPLE" "14_call_consensus"
-        activate_tools fgbio
-
-        local -a min_reads_args=()
-        local _mr
-        IFS=' ' read -ra _mr_vals <<< "$MIN_READS"
-        for _mr in "${_mr_vals[@]}"; do min_reads_args+=(--min-reads "$_mr"); done
-
-        log "  min-reads: ${MIN_READS}  |  error-rate-pre: ${ERROR_RATE_PRE_UMI}  |  post: ${ERROR_RATE_POST_UMI}  |  threads: ${EFF_CONSENSUS}"
-        run_tool "CallDuplexConsensusReads" \
-            fgbio --tmp-dir="${TMP}" --compression=1 --log-level=Warning \
-                CallDuplexConsensusReads \
-                --input="${GROUPED_BAM}" --output="${CONS_UBAM}" \
-                --error-rate-pre-umi="${ERROR_RATE_PRE_UMI}" \
-                --error-rate-post-umi="${ERROR_RATE_POST_UMI}" \
-                --min-input-base-quality="${MIN_BASE_QUALITY}" \
-                --threads="${EFF_CONSENSUS}" \
-                "${min_reads_args[@]}"
-        check_output "$CONS_UBAM" "consensus unaligned BAM"
-
-        activate_tools picard
-        run_tool "SortSam (consensus, queryname)" \
-            picard_common SortSam I="${CONS_UBAM}" O="${CONS_UBAM_QS}" SO=queryname
-        check_output "$CONS_UBAM_QS" "queryname-sorted consensus unaligned BAM"
-
-        ckpt_mark "$SAMPLE" "14_call_consensus"
-        do_intermediate_cleanup "step 14" "$CONS_UBAM" "$GROUPED_BAM" "$PRE_CONS_BAM"
-    fi
-
-    # Empty consensus guard
-    activate_tools samtools
-    local cons_count
-    cons_count=$(samtools view -c "${CONS_UBAM_QS}" 2>>"${LOGFILE}") || cons_count=0
-    if [[ "$cons_count" -eq 0 ]]; then
-        warn "[${SAMPLE}] 0 consensus reads produced. Expected for low-depth data."
-        warn "[${SAMPLE}] Skipping steps 15-20. Tip: use --min-reads '1 1 1' for toy data."
-        return 0
-    fi
-    log "[${SAMPLE}] Consensus reads to align: ${cons_count}"
-
-    # --------------------------------------------------------------------------
-    # STEP 15 -- picard SamToFastq (consensus)
-    # --------------------------------------------------------------------------
-    step "[${SAMPLE}] Step 15 -- picard SamToFastq (consensus R1 + R2)"
-    if ckpt_done "$SAMPLE" "15_consensus_to_fastq"; then log "Step 15 already done, skipping"
-    else
-        ckpt_clear "$SAMPLE" "15_consensus_to_fastq"
-        activate_tools picard
-        run_tool "SamToFastq (consensus)" \
-            picard_common SamToFastq \
-                I="${CONS_UBAM_QS}" F="${CONS_R1}" F2="${CONS_R2}" \
-                INCLUDE_NON_PF_READS=true
-        check_output "$CONS_R1" "consensus R1 FASTQ"
-        ckpt_mark "$SAMPLE" "15_consensus_to_fastq"
-    fi
-
-    # --------------------------------------------------------------------------
-    # STEP 16 -- bwa mem -Y -K (consensus) + samtools sort
-    # Same filtering and no-index optimization as step 08.
-    # --------------------------------------------------------------------------
-    step "[${SAMPLE}] Step 16 -- bwa mem (consensus) + samtools sort"
-    if ckpt_done "$SAMPLE" "16_align_consensus"; then log "Step 16 already done, skipping"
-    else
-        ckpt_clear "$SAMPLE" "16_align_consensus"
-        activate_tools bwa
-        log "[${SAMPLE}] Aligning consensus reads (bwa mem -Y -K ${BWA_CHUNK} -t ${EFF_THREADS})..."
-        bwa mem -Y -K "${BWA_CHUNK}" -t "${EFF_THREADS}" \
-            "${REFERENCE}" "${CONS_R1}" "${CONS_R2}" \
-            2> >(grep -Ev "^\[M::" >> "${LOGFILE}") \
-        | samtools sort -@ "${EFF_SORT}" -T "${TMP}/samtools_sort_cons" \
-            -o "${CONS_ALIGNED}" - 2>> "${LOGFILE}" \
-        || die "[${SAMPLE}] bwa mem (consensus) | samtools sort failed"
-        check_output "$CONS_ALIGNED" "consensus aligned BAM"
-        ckpt_mark "$SAMPLE" "16_align_consensus"
-        do_intermediate_cleanup "step 16" "$CONS_R1" "$CONS_R2"
-    fi
-
-    # --------------------------------------------------------------------------
-    # STEP 17 -- picard MergeBamAlignment (consensus)
-    # UNMAPPED=CONS_UBAM_QS: queryname-sorted (v1.4.0 fix).
-    # --------------------------------------------------------------------------
-    step "[${SAMPLE}] Step 17 -- picard MergeBamAlignment (consensus)"
-    if ckpt_done "$SAMPLE" "17_merge_consensus"; then log "Step 17 already done, skipping"
-    else
-        ckpt_clear "$SAMPLE" "17_merge_consensus"
-        activate_tools picard
-        run_tool "MergeBamAlignment (consensus)" \
-            picard_common MergeBamAlignment \
-                VALIDATION_STRINGENCY=SILENT \
-                UNMAPPED="${CONS_UBAM_QS}" ALIGNED="${CONS_ALIGNED}" \
-                O="${CONS_MERGED}" R="${REFERENCE}" \
-                CLIP_ADAPTERS=false CREATE_INDEX=true \
-                EXPECTED_ORIENTATIONS=FR MAX_GAPS=-1 \
-                SORT_ORDER=coordinate ALIGNER_PROPER_PAIR_FLAGS=false \
-                ATTRIBUTES_TO_RETAIN=X0 \
-                ATTRIBUTES_TO_RETAIN=ZS ATTRIBUTES_TO_RETAIN=ZI \
-                ATTRIBUTES_TO_RETAIN=ZM ATTRIBUTES_TO_RETAIN=ZC \
-                ATTRIBUTES_TO_RETAIN=ZN \
-                ATTRIBUTES_TO_RETAIN=ad ATTRIBUTES_TO_RETAIN=bd \
-                ATTRIBUTES_TO_RETAIN=cd \
-                ATTRIBUTES_TO_RETAIN=ae ATTRIBUTES_TO_RETAIN=be \
-                ATTRIBUTES_TO_RETAIN=ce
-        check_output "$CONS_MERGED" "consensus merged BAM"
-        ckpt_mark "$SAMPLE" "17_merge_consensus"
-        do_intermediate_cleanup "step 17" "$CONS_UBAM_QS" "$CONS_ALIGNED"
-    fi
-
-    # --------------------------------------------------------------------------
-    # STEP 18 -- picard AddOrReplaceReadGroups -> final BAM
-    # --------------------------------------------------------------------------
-    step "[${SAMPLE}] Step 18 -- picard AddOrReplaceReadGroups -> final BAM"
-    if ckpt_done "$SAMPLE" "18_read_groups"; then log "Step 18 already done, skipping"
-    else
-        ckpt_clear "$SAMPLE" "18_read_groups"
-        activate_tools picard
-        run_tool "AddOrReplaceReadGroups" \
-            picard_common AddOrReplaceReadGroups \
-                I="${CONS_MERGED}" O="${FINAL_BAM}" \
-                RGID="${SAMPLE}" RGLB="lib_${SAMPLE}" \
-                RGPL=ILLUMINA RGSM="${SAMPLE}" RGPU=NA \
-                CREATE_INDEX=true
-        check_output "$FINAL_BAM" "final BAM"
-        ckpt_mark "$SAMPLE" "18_read_groups"
-        do_intermediate_cleanup "step 18" "$CONS_MERGED"
-    fi
-
-    # --------------------------------------------------------------------------
-    # STEPS 19 + 20 -- post-consensus metrics + flagstat/idxstats  [ALWAYS PARALLEL]
-    #
-    # CollectHsMetrics (step 19), flagstat, and idxstats (step 20) all read
-    # FINAL_BAM read-only and write to separate QC files.
-    # Running all three as background jobs and waiting at the end saves
-    # 30-120s/sample for large consensus BAMs.
-    # --------------------------------------------------------------------------
-    local need19=true need20=true
+    # CollectHsMetrics (19), samtools flagstat+idxstats (20), and optionally
+    # ErrorRateByReadPosition post (21) all read FINAL_BAM read-only and write
+    # to separate QC files. All launched as background jobs.
+    # ==========================================================================
+    local need19=true need20=true need21=false
     ckpt_done "$SAMPLE" "19_hs_metrics_post" && need19=false || true
     ckpt_done "$SAMPLE" "20_flagstat"         && need20=false || true
+    if [[ "$DO_ERROR_RATE" == true ]]; then
+        need21=true
+        ckpt_done "$SAMPLE" "21_error_rate_post" && need21=false || true
+    fi
 
-    if [[ "$need19" == true || "$need20" == true ]]; then
-        step "[${SAMPLE}] Steps 19+20 -- post-consensus metrics + flagstat [parallel]"
-        activate_tools picard
-        local EBR_PICARD2="$EBROOTPICARD"
+    if [[ "$need19" == true || "$need20" == true || ( "$DO_ERROR_RATE" == true && "$need21" == true ) ]]; then
+        step "[${SAMPLE}] Steps 19+20${DO_ERROR_RATE:++21} -- post-final metrics [parallel]"
+
         local bg19_log="${TMP}/bg_19_hsmet.log"
         local bg20f_log="${TMP}/bg_20_flagstat.log"
         local bg20i_log="${TMP}/bg_20_idxstats.log"
+        local bg21_log="${TMP}/bg_21_errrate.log"
 
+        # Step 19: CollectHsMetrics post
         if [[ "$need19" == true ]]; then
             ckpt_clear "$SAMPLE" "19_hs_metrics_post"
+            activate_tools picard
+            local EBR_PICARD2="$EBROOTPICARD"
+            log "  -> CollectHsMetrics post [background]"
             (
                 java -Xmx"${JAVA_MEM}" -jar "${EBR_PICARD2}/picard.jar" CollectHsMetrics \
                     I="${FINAL_BAM}" O="${QC}/${SAMPLE}.hs_metrics_post.txt" \
                     R="${REFERENCE}" \
+
                     BAIT_INTERVALS="${BAIT_INTERVAL_LIST}" \
                     TARGET_INTERVALS="${TARGET_INTERVAL_LIST}" \
                     PER_TARGET_COVERAGE="${QC}/${SAMPLE}.per_target_coverage_post.txt" \
@@ -1176,40 +1608,74 @@ process_sample() {
             _BG_PIDS+=($!); _BG_NAMES+=("CollectHsMetrics post"); _BG_LOGS+=("$bg19_log")
         fi
 
+        # Step 20: flagstat + idxstats
         if [[ "$need20" == true ]]; then
             ckpt_clear "$SAMPLE" "20_flagstat"
             activate_tools samtools
-            (samtools flagstat "${FINAL_BAM}" > "${QC}/${SAMPLE}.flagstat.txt") \
+            log "  -> samtools flagstat [background]"
+            ( samtools flagstat "${FINAL_BAM}" > "${QC}/${SAMPLE}.flagstat.txt" ) \
                 >> "$bg20f_log" 2>&1 &
             _BG_PIDS+=($!); _BG_NAMES+=("samtools flagstat"); _BG_LOGS+=("$bg20f_log")
 
-            (samtools idxstats "${FINAL_BAM}" > "${QC}/${SAMPLE}.idxstats.txt") \
+            log "  -> samtools idxstats [background]"
+            ( samtools idxstats "${FINAL_BAM}" > "${QC}/${SAMPLE}.idxstats.txt" ) \
                 >> "$bg20i_log" 2>&1 &
             _BG_PIDS+=($!); _BG_NAMES+=("samtools idxstats"); _BG_LOGS+=("$bg20i_log")
         fi
 
-        # Wait for all and mark checkpoints
-        local step19_ok=true step20_ok=true i
+        # Step 21: ErrorRateByReadPosition post
+        if [[ "$DO_ERROR_RATE" == true && "$need21" == true ]]; then
+            ckpt_clear "$SAMPLE" "21_error_rate_post"
+            activate_tools fgbio
+            local bg21_log="${TMP}/bg_21_errrate.log"
+            local -a _errpost_args=()
+            for _v in "${SNP_VCF_LIST[@]}"; do _errpost_args+=("--variants" "$_v"); done
+            log "  -> ErrorRateByReadPosition post [background]"
+            (
+                fgbio --tmp-dir="${TMP}" --log-level=Warning \
+                    ErrorRateByReadPosition \
+                    --input="${FINAL_BAM}" \
+                    --output="${QC}/${SAMPLE}.post" \
+                    --ref="${REFERENCE}" \
+                    "${_errpost_args[@]}" \
+                    --intervals="${TARGET_BED}"
+            ) >> "$bg21_log" 2>&1 &
+            _BG_PIDS+=($!); _BG_NAMES+=("ErrorRateByReadPosition post"); _BG_LOGS+=("$bg21_log")
+        fi
+
+        local step19_ok=true step20_ok=true step21_ok=true i
         for i in "${!_BG_PIDS[@]}"; do
             local pid="${_BG_PIDS[$i]}" name="${_BG_NAMES[$i]}" bg_log="${_BG_LOGS[$i]}"
             if wait "$pid"; then
                 log "  [OK] ${name}"
             else
                 warn "  ${name} FAILED (non-fatal)"
-                [[ "$name" == "CollectHsMetrics post" ]] && step19_ok=false
-                [[ "$name" == samtools* ]] && step20_ok=false
+                case "$name" in
+                    "CollectHsMetrics post") step19_ok=false ;;
+                    "samtools flagstat"|"samtools idxstats") step20_ok=false ;;
+                    "ErrorRateByReadPosition post") step21_ok=false ;;
+                esac
             fi
             [[ -f "$bg_log" ]] && { cat "$bg_log" >> "${LOGFILE}"; rm -f "$bg_log"; }
         done
         _BG_PIDS=(); _BG_NAMES=(); _BG_LOGS=()
 
-        [[ "$step19_ok" == true && "$need19" == true ]] && {
+        if [[ "$step19_ok" == true && "$need19" == true ]]; then
             check_output "${QC}/${SAMPLE}.hs_metrics_post.txt" "post-consensus HsMetrics"
             ckpt_mark "$SAMPLE" "19_hs_metrics_post"
-        }
-        [[ "$step20_ok" == true && "$need20" == true ]] && ckpt_mark "$SAMPLE" "20_flagstat"
+        fi
+        if [[ "$step20_ok" == true && "$need20" == true ]]; then
+            check_output "${QC}/${SAMPLE}.flagstat.txt" "samtools flagstat"
+            check_output "${QC}/${SAMPLE}.idxstats.txt" "samtools idxstats"
+            ckpt_mark "$SAMPLE" "20_flagstat"
+        fi
+        if [[ "$DO_ERROR_RATE" == true && "$step21_ok" == true && "$need21" == true ]]; then
+            check_output "${QC}/${SAMPLE}.post.error_rate_by_read_position.txt" \
+                         "ErrorRateByReadPosition post"
+            ckpt_mark "$SAMPLE" "21_error_rate_post"
+        fi
     else
-        log "[${SAMPLE}] Steps 19+20 -- already done"
+        log "[${SAMPLE}] Steps 19+20${DO_ERROR_RATE:++21} -- already done"
     fi
 
     if [[ "$DO_CLEANUP" == true ]]; then
@@ -1220,9 +1686,9 @@ process_sample() {
     step "[${SAMPLE}] COMPLETE -- ${FINAL_BAM}"
 }
 
-# ==============================================================================
+# ============================================================================
 # MAIN
-# ==============================================================================
+# ============================================================================
 main() {
     parse_args "$@"
 
@@ -1246,6 +1712,8 @@ main() {
     log "  Reference              : ${REFERENCE}"
     log "  Target BED             : ${TARGET_BED}"
     log "  Bait BED               : ${BAIT_BED:-[same as target]}"
+    log "  Pipeline mode          : ${PIPELINE_MODE}"
+    log "  Error rate             : ${DO_ERROR_RATE}"
     log "  Threads (total)        : ${THREADS}"
     local _eff=$(( THREADS / PARALLEL_SAMPLES ))
     _eff=$(( _eff < 1 ? 1 : _eff ))
@@ -1276,6 +1744,7 @@ main() {
 
     check_disk_space "$OUTPUT_DIR" 150
     prepare_interval_lists
+    generate_flowchart
 
     mapfile -t SAMPLES < <(
         tr -d '\r' < "$SAMPLE_SHEET" \
@@ -1286,7 +1755,7 @@ main() {
     log "Samples to process (${#SAMPLES[@]}), parallel limit: ${PARALLEL_SAMPLES}"
     for s in "${SAMPLES[@]}"; do log "  - ${s}"; done
 
-    # ── Parallel sample execution ───────────────────────────────────────────────
+    # -- Parallel sample execution -------------------------------------------
     local _threads_per_sample=$(( THREADS / PARALLEL_SAMPLES ))
     _threads_per_sample=$(( _threads_per_sample < 1 ? 1 : _threads_per_sample ))
 
@@ -1300,7 +1769,9 @@ main() {
         for i in "${!_POOL_PIDS[@]}"; do
             local pid="${_POOL_PIDS[$i]}" name="${_POOL_NAMES[$i]}" slog="${_POOL_LOGS[$i]}"
             if kill -0 "$pid" 2>/dev/null; then
-                new_pids+=("$pid"); new_names+=("$name"); new_logs+=("$slog")
+                new_pids+=("$pid")
+                new_names+=("$name")
+                new_logs+=("$slog")
             else
                 local rc=0; wait "$pid" || rc=$?
                 [[ -f "$slog" ]] && cat "$slog" >> "$LOGFILE"
@@ -1325,8 +1796,6 @@ main() {
         (
             set -euo pipefail
             LOGFILE="$s_log"
-            # PARALLEL_SAMPLES=1: prevents double-division of threads inside
-            # process_sample (THREADS already holds the per-sample allocation).
             PARALLEL_SAMPLES=1
             THREADS="$_threads_per_sample"
             _LAST_TOOLSET=""
@@ -1343,7 +1812,7 @@ main() {
         [[ ${#_POOL_PIDS[@]} -gt 0 ]] && sleep 0.5
     done
 
-    # ── MultiQC ────────────────────────────────────────────────────────────────
+    # -- MultiQC -------------------------------------------------------------
     step "MultiQC -- aggregating QC reports"
     _LAST_TOOLSET=""
     activate_tools multiqc
@@ -1361,7 +1830,7 @@ main() {
     step "PIPELINE SUMMARY"
     log "Finished  : $(date '+%Y-%m-%dT%H:%M:%S')"
     log "Output    : ${OUTPUT_DIR}"
-    log "Final BAMs: ${OUTPUT_DIR}/*.final.bam"
+    log "Final BAMs: ${OUTPUT_DIR}/*.consensus.bam or ${OUTPUT_DIR}/*.dedup.bam"
     log "MultiQC   : ${OUTPUT_DIR}/qc/multiqc_report.html"
     log "Log       : ${LOGFILE}"
 
