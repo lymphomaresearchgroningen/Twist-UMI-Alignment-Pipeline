@@ -1,9 +1,21 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_preprocess.sh                                              v2.0.2
+# twist_umi_preprocess.sh                                              v2.0.3
 #
 # FASTQ (demultiplexed, PE150) -> consensus OR UMI-aware-deduplicated BAM
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
+#
+# CHANGES IN v2.0.3:
+#
+#   FIX — ErrorRateByReadPosition --variant-vcfs flag wrong
+#     fgbio 2.2.1 uses --variants (short: -v), not --variant-vcfs.
+#     Fixed in all three call sites: bg-mode pre, sequential pre, post.
+#
+#   FIX — ErrorRateByReadPosition failures are now non-fatal
+#     All check_output() calls for error rate results are replaced with
+#     warn-only guards. A missing/empty error rate file now logs a warning
+#     and skips the checkpoint (so it retries on re-run) without killing
+#     the sample. BQSR, alignment, and consensus/dedup steps are unaffected.
 #
 # CHANGES IN v2.0.2:
 #
@@ -69,7 +81,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.2"
+readonly SCRIPT_VERSION="2.0.3"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
@@ -1446,7 +1458,7 @@ process_sample() {
             ckpt_clear "$SAMPLE" "12b_error_rate_pre"
             local bg12b_log="${TMP}/bg_12b_errrate_pre.log"
             local _errpre_args=()
-            for _v in "${SNP_VCF_LIST[@]}"; do _errpre_args+=("--variant-vcfs" "$_v"); done
+            for _v in "${SNP_VCF_LIST[@]}"; do _errpre_args+=("--variants" "$_v"); done
             local _mod_fgb_local="$MOD_FGBIO"
             local _base_mod_local2="$BASE_MODULES"
             log "  -> ErrorRateByReadPosition pre [background]"
@@ -1505,9 +1517,12 @@ process_sample() {
             }
             [[ "$need12" == true ]] && ckpt_mark "$SAMPLE" "12_aln_metrics"
             if [[ "$DO_ERROR_RATE" == true && "$need12b" == true ]]; then
-                check_output "${QC}/${SAMPLE}.pre.error_rate_by_read_position.txt" \
-                             "ErrorRateByReadPosition pre"
-                ckpt_mark "$SAMPLE" "12b_error_rate_pre"
+                local _errpre_out="${QC}/${SAMPLE}.pre.error_rate_by_read_position.txt"
+                if [[ -f "$_errpre_out" && -s "$_errpre_out" ]]; then
+                    ckpt_mark "$SAMPLE" "12b_error_rate_pre"
+                else
+                    warn "[${SAMPLE}] ErrorRateByReadPosition pre: output missing or empty (non-fatal, will retry on re-run)"
+                fi
             fi
         else
             warn "[${SAMPLE}] Background metrics (11+12) failed -- will retry on re-run"
@@ -1579,18 +1594,28 @@ process_sample() {
             ckpt_clear "$SAMPLE" "12b_error_rate_pre"
             activate_tools fgbio
             local _errpre_seq=()
-            for _v in "${SNP_VCF_LIST[@]}"; do _errpre_seq+=("--variant-vcfs" "$_v"); done
-            run_tool "ErrorRateByReadPosition pre" \
-                fgbio --tmp-dir="${TMP}" --log-level=Warning \
+            for _v in "${SNP_VCF_LIST[@]}"; do _errpre_seq+=("--variants" "$_v"); done
+            log "  -> ErrorRateByReadPosition pre (non-fatal)"
+            local _errpre12b_ok=true
+            if ! fgbio --tmp-dir="${TMP}" --log-level=Warning \
                     ErrorRateByReadPosition \
                     --input="${PRE_CONS_BAM}" \
                     --output="${QC}/${SAMPLE}.pre" \
                     --ref="${REFERENCE}" \
                     "${_errpre_seq[@]}" \
-                    --intervals="${TARGET_INTERVAL_LIST}"
-            check_output "${QC}/${SAMPLE}.pre.error_rate_by_read_position.txt" \
-                         "ErrorRateByReadPosition pre"
-            ckpt_mark "$SAMPLE" "12b_error_rate_pre"
+                    --intervals="${TARGET_INTERVAL_LIST}" \
+                    >> "${LOGFILE}" 2>&1; then
+                warn "[${SAMPLE}] ErrorRateByReadPosition pre failed (non-fatal)"
+                _errpre12b_ok=false
+            fi
+            if [[ "$_errpre12b_ok" == true ]]; then
+                local _ep12b_out="${QC}/${SAMPLE}.pre.error_rate_by_read_position.txt"
+                if [[ -f "$_ep12b_out" && -s "$_ep12b_out" ]]; then
+                    ckpt_mark "$SAMPLE" "12b_error_rate_pre"
+                else
+                    warn "[${SAMPLE}] ErrorRateByReadPosition pre: output missing (non-fatal)"
+                fi
+            fi
         elif [[ "$DO_ERROR_RATE" == true ]]; then
             log "[${SAMPLE}] Step 12b -- already done"
         fi
@@ -1831,7 +1856,7 @@ process_sample() {
         if [[ "$DO_ERROR_RATE" == true && "$need21" == true ]]; then
             ckpt_clear "$SAMPLE" "21_error_rate_post"
             local _errpost_args=()
-            for _v in "${SNP_VCF_LIST[@]}"; do _errpost_args+=("--variant-vcfs" "$_v"); done
+            for _v in "${SNP_VCF_LIST[@]}"; do _errpost_args+=("--variants" "$_v"); done
             local _mod_fgb_post="$MOD_FGBIO"
             local _base_mod_post="$BASE_MODULES"
             log "  -> ErrorRateByReadPosition post [background]"
@@ -1878,10 +1903,17 @@ process_sample() {
             check_output "${QC}/${SAMPLE}.idxstats.txt" "samtools idxstats"
             ckpt_mark "$SAMPLE" "20_flagstat"
         fi
-        if [[ "$DO_ERROR_RATE" == true && "$step21_ok" == true && "$need21" == true ]]; then
-            check_output "${QC}/${SAMPLE}.post.error_rate_by_read_position.txt" \
-                         "ErrorRateByReadPosition post"
-            ckpt_mark "$SAMPLE" "21_error_rate_post"
+        if [[ "$DO_ERROR_RATE" == true && "$need21" == true ]]; then
+            if [[ "$step21_ok" == true ]]; then
+                local _ep21_out="${QC}/${SAMPLE}.post.error_rate_by_read_position.txt"
+                if [[ -f "$_ep21_out" && -s "$_ep21_out" ]]; then
+                    ckpt_mark "$SAMPLE" "21_error_rate_post"
+                else
+                    warn "[${SAMPLE}] ErrorRateByReadPosition post: output missing (non-fatal)"
+                fi
+            else
+                warn "[${SAMPLE}] ErrorRateByReadPosition post failed (non-fatal)"
+            fi
         fi
     else
         log "[${SAMPLE}] Steps ${post_label} -- already done"
