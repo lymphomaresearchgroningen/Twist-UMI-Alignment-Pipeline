@@ -519,7 +519,7 @@ Open `pipeline_flowchart.html` in a browser and print it to PDF. The script also
 * Use `--cleanup-intermediate` when disk space is limited.
 * Reduce `--parallel-samples` if memory becomes tight.
 * Use `--force` only when you explicitly want to rebuild everything.
-* For tiny or toy data, the default consensus thresholds may be too strict; the script itself notes that `--min-reads '1 1 1'` can help in such cases.
+* For testing on tiny datasets or toy data, the default consensus thresholds may be too strict. `--min-reads '1 0 0'` can help in such cases.
 
 ---
 
