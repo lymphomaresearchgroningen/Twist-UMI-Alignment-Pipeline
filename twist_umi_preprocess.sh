@@ -1,9 +1,36 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_preprocess.sh                                              v2.0.3
+# twist_umi_preprocess.sh                                              v2.0.4
 #
 # FASTQ (demultiplexed, PE150) -> consensus OR UMI-aware-deduplicated BAM
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
+#
+# CHANGES IN v2.0.4:
+#
+#   NEW — UMI auto-detection and dual UMI extraction mode (--umi-mode)
+#     Two FASTQ/BAM layouts exist depending on whether the sequencing provider
+#     ran fastp UMI extraction before delivery:
+#
+#       header  (e.g. 106089 batches, fastp-processed by GenomeScan):
+#         UMI already in read name: @...:ATCGT+GCATC  -> fgbio CopyUmiFromReadName
+#
+#       inline  (e.g. 105689 batches, raw sequencer output):
+#         UMI physically in first bases of each read (Twist 5M2S+T structure)
+#         -> fgbio ExtractUmisFromBam
+#            --read-structure 5M2S+T 5M2S+T
+#            --molecular-index-tags ZA ZB --single-tag RX
+#
+#     --umi-mode auto (default): probes the first read name of the first FASTQ.
+#       If the last colon-delimited field contains only ACGTN+/- chars (UMI
+#       pattern), selects 'header' mode; otherwise selects 'inline' mode.
+#       Detected mode is printed to the log at the start of step 06.
+#     --umi-mode header|inline: force a specific mode (skip auto-detection).
+#     --read-structure STR: read structure for ExtractUmisFromBam in inline
+#       mode.  [default: "5M2S+T 5M2S+T"  (Twist UMI adapter standard)]
+#       Both R1 and R2 structures are supplied as a single quoted string,
+#       e.g. --read-structure "5M2S+T 5M2S+T"
+#
+#     Steps 07-21 are identical for both modes; both produce an RX-tagged uBAM.
 #
 # CHANGES IN v2.0.3:
 #
@@ -81,7 +108,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.3"
+readonly SCRIPT_VERSION="2.0.4"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
@@ -119,6 +146,8 @@ CUTADAPT_QUALITY=20
 
 # -- Feature flags -------------------------------------------------------------
 PIPELINE_MODE="consensus"   # consensus | dedup
+UMI_MODE="auto"             # auto | header | inline
+READ_STRUCTURE="5M2S+T 5M2S+T"  # fgbio read structure for inline UMI mode
 DO_BQSR=false
 DO_ERROR_RATE=false
 DO_CLEANUP=false
@@ -253,6 +282,12 @@ OPTIONAL
   --snp-vcf     FILE  VCF of known SNPs for ErrorRateByReadPosition (repeat)
   --error-rate        Enable fgbio ErrorRateByReadPosition (pre + post BAM).
                       Requires --snp-vcf, or auto-shared from --known-sites.
+  --umi-mode    STR   UMI extraction mode: auto | header | inline  [default: auto]
+                        auto:   probe first read name to detect format
+                        header: UMI in read name (fgbio CopyUmiFromReadName)
+                        inline: UMI in read sequence (fgbio ExtractUmisFromBam)
+  --read-structure STR  Read structure for inline UMI mode  [default: "5M2S+T 5M2S+T"]
+                        Twist standard: 5bp UMI, 2bp skip, template (both reads)
   --parallel-samples N  Run N samples concurrently  [default: 1]
   --bg-qc             Overlap QC/metrics steps with adjacent pipeline steps
   --threads     INT   Total CPUs  [default: \$SLURM_CPUS_PER_TASK or 8]
@@ -301,6 +336,8 @@ parse_args() {
             --target-bed)            TARGET_BED="$2";             shift 2 ;;
             --bait-bed)              BAIT_BED="$2";               shift 2 ;;
             --mode)                  PIPELINE_MODE="$2";          shift 2 ;;
+            --umi-mode)              UMI_MODE="$2";               shift 2 ;;
+            --read-structure)        READ_STRUCTURE="$2";         shift 2 ;;
             --known-sites)           KNOWN_SITES_LIST+=("$2");    shift 2 ;;
             --bqsr)                  DO_BQSR=true;                shift   ;;
             --snp-vcf)               SNP_VCF_LIST+=("$2");        shift 2 ;;
@@ -434,6 +471,9 @@ validate_inputs() {
 
     [[ "$PIPELINE_MODE" == "consensus" || "$PIPELINE_MODE" == "dedup" ]] \
         || die "--mode must be 'consensus' or 'dedup' (got: '${PIPELINE_MODE}')"
+
+    [[ "$UMI_MODE" == "auto" || "$UMI_MODE" == "header" || "$UMI_MODE" == "inline" ]] \
+        || die "--umi-mode must be 'auto', 'header', or 'inline' (got: '${UMI_MODE}')"
 
     [[ -d "$INPUT_DIR"    ]] || die "Input dir not found: ${INPUT_DIR}"
     [[ -f "$SAMPLE_SHEET" ]] || die "Sample sheet not found: ${SAMPLE_SHEET}"
@@ -649,6 +689,51 @@ find_fastqs() {
 }
 
 # ==============================================================================
+# UMI MODE DETECTION
+# Inspects the first read name of the sample's first R1 FASTQ to determine
+# whether the UMI has been extracted to the read name header (by fastp etc.)
+# or is still physically inline in the read sequence.
+#
+# Header UMI (CopyUmiFromReadName):
+#   Read name ends with a colon-delimited field that contains only ACGTN
+#   characters plus a '+' or '-' separator, e.g.:  ....:GNATA+CGAAT
+#
+# Inline UMI (ExtractUmisFromBam):
+#   Last colon-delimited field is numeric (standard Illumina y-coord) and
+#   no UMI is embedded in the name, e.g.:  ...:1101:10004:11992
+#
+# Returns (via stdout): "header" or "inline"
+# ==============================================================================
+detect_umi_mode_for_sample() {
+    local sample="$1"
+    # find_fastqs must have been called for this sample already
+    local r1="${R1_FILES[0]:-}"
+    [[ -f "$r1" ]] || { warn "detect_umi_mode: no R1 FASTQ found, defaulting to header"; echo "header"; return; }
+
+    local first_name
+    first_name=$(zcat "$r1" 2>/dev/null | head -1 | sed 's/^@//' | awk '{print $1}')
+
+    if [[ -z "$first_name" ]]; then
+        warn "[${sample}] UMI auto-detect: could not read first read name, defaulting to header"
+        echo "header"; return
+    fi
+
+    # Extract the last colon-delimited field
+    local last_field
+    last_field=$(printf '%s' "$first_name" | awk -F: '{print $NF}')
+
+    # UMI pattern: contains only ACGTN (upper or lower) and exactly one +/-
+    # separator, length 4-25, must NOT be purely numeric
+    if printf '%s' "$last_field" | grep -qE '^[ACGTNacgtn]{2,15}[+\-][ACGTNacgtn]{2,15}$'; then
+        log "[${sample}] UMI auto-detect: UMI in read name ('${last_field}') -> header mode"
+        echo "header"
+    else
+        log "[${sample}] UMI auto-detect: no UMI in read name ('${last_field}') -> inline mode"
+        echo "inline"
+    fi
+}
+
+# ==============================================================================
 # PIPELINE FLOWCHART GENERATOR
 # Writes pipeline_flowchart.md  (Mermaid source + step/MultiQC tables)
 #        pipeline_flowchart.html (self-contained; open in browser to render)
@@ -692,7 +777,7 @@ generate_flowchart() {
     S03["03 Cutadapt [FG]<br/>cutadapt '"${cut_v}"'<br/>trimmed_R1/R2.fastq.gz<br/>*.cutadapt.json"]:::fg
     S04["04 FastQC trimmed [BG]<br/>FastQC '"${fqc_v}"'<br/>trimmed_*_fastqc.html/zip"]:::bg
     S05["05 FastqToSam [FG]<br/>picard '"${pic_v}"'<br/>unaligned.bam"]:::fg
-    S06["06 CopyUmiFromReadName [FG]<br/>fgbio '"${fgb_v}"'<br/>unaligned_umi.bam"]:::fg
+    S06["06 UMI extraction [FG]<br/>fgbio '"${fgb_v}"'<br/>auto: header?CopyUmiFromReadName<br/>or inline?ExtractUmisFromBam<br/>unaligned_umi.bam"]:::fg
     S07["07 SamToFastq [FG]<br/>picard '"${pic_v}"'<br/>align_R1/R2.fastq.gz"]:::fg
     S08["08 bwa mem + samtools sort [FG]<br/>bwa '"${bwa_v}"' + samtools '"${sam_v}"'<br/>aligned.bam"]:::fg
     S08b["08b samtools stats [BG]<br/>samtools '"${sam_v}"'<br/>{S}.samtools_stats.txt"]:::bg
@@ -801,7 +886,7 @@ generate_flowchart() {
     step_rows+="<tr><td>03</td><td>cutadapt ${cut_v}</td><td>shared</td><td><code>trimmed_R1/R2.fastq.gz</code>, <code>*.cutadapt.json</code></td><td class='fg-cell'>fg</td></tr>"
     step_rows+="<tr><td>04</td><td>FastQC ${fqc_v}</td><td>shared</td><td><code>trimmed_*_fastqc.html/zip</code></td><td class='bg-cell'>bg</td></tr>"
     step_rows+="<tr><td>05</td><td>picard ${pic_v} FastqToSam</td><td>shared</td><td><code>unaligned.bam</code></td><td class='fg-cell'>fg</td></tr>"
-    step_rows+="<tr><td>06</td><td>fgbio ${fgb_v} CopyUmiFromReadName</td><td>shared</td><td><code>unaligned_umi.bam</code></td><td class='fg-cell'>fg</td></tr>"
+    step_rows+="<tr><td>06</td><td>fgbio ${fgb_v}<br/>auto: CopyUmiFromReadName (header)<br/>or ExtractUmisFromBam (inline)</td><td>shared</td><td><code>unaligned_umi.bam</code><br/>RX, ZA, ZB tags set</td><td class='fg-cell'>fg</td></tr>"
     step_rows+="<tr><td>07</td><td>picard ${pic_v} SamToFastq</td><td>shared</td><td><code>align_R1/R2.fastq.gz</code></td><td class='fg-cell'>fg</td></tr>"
     step_rows+="<tr><td>08</td><td>bwa ${bwa_v} + samtools ${sam_v}</td><td>shared</td><td><code>aligned.bam</code></td><td class='fg-cell'>fg</td></tr>"
     step_rows+="<tr><td>08b</td><td>samtools ${sam_v} stats</td><td>shared</td><td><code>*.samtools_stats.txt</code></td><td class='bg-cell'>bg w/09</td></tr>"
@@ -864,7 +949,7 @@ MDHEADER
         echo "| 03 Cutadapt | cutadapt ${cut_v} | shared | \`trimmed_R1/R2.fastq.gz\`, \`*.cutadapt.json\` | fg |"
         echo "| 04 FastQC trimmed | FastQC ${fqc_v} | shared | \`trimmed_*_fastqc.html/zip\` | bg |"
         echo "| 05 FastqToSam | picard ${pic_v} | shared | \`unaligned.bam\` | fg |"
-        echo "| 06 CopyUmiFromReadName | fgbio ${fgb_v} | shared | \`unaligned_umi.bam\` | fg |"
+        echo "| 06 UMI extraction (auto-detect) | fgbio ${fgb_v} CopyUmiFromReadName OR ExtractUmisFromBam | shared | \`unaligned_umi.bam\` (RX/ZA/ZB set) | fg |"
         echo "| 07 SamToFastq | picard ${pic_v} | shared | \`align_R1/R2.fastq.gz\` | fg |"
         echo "| 08 bwa mem + sort | bwa ${bwa_v}, samtools ${sam_v} | shared | \`aligned.bam\` | fg |"
         echo "| **08b samtools stats** | samtools ${sam_v} | shared | \`*.samtools_stats.txt\` | **bg w/09** |"
@@ -1215,26 +1300,72 @@ process_sample() {
     fi
 
     # --------------------------------------------------------------------------
-    # STEP 06 -- fgbio CopyUmiFromReadName -> RX tag
+    # STEP 06 -- UMI extraction -> RX tag
+    #
+    # Two modes depending on how the sequencing provider delivered the data:
+    #
+    #   header (CopyUmiFromReadName):
+    #     UMI already in read name by fastp: @...:ATCGT+GCATC
+    #     fgbio copies it to the RX BAM tag. Read sequence unchanged.
+    #
+    #   inline (ExtractUmisFromBam):
+    #     Raw sequencer output; UMI is physically in the first bases of each
+    #     read (Twist structure: 5M2S+T = 5bp UMI, 2bp skip, template).
+    #     fgbio extracts the UMI, sets ZA/ZB/RX tags, and trims UMI+skip
+    #     from the read sequence so downstream tools see clean template bases.
+    #
     # NOTE: "WARNING: Zero Bytes Written : 0" from Intel GKL IntelInflater is
-    # benign. It fires on empty gzip flush blocks; does not indicate data loss.
+    # benign — fires on empty gzip flush blocks, not data loss.
     # --------------------------------------------------------------------------
-    step "[${SAMPLE}] Step 06 -- fgbio CopyUmiFromReadName"
+    step "[${SAMPLE}] Step 06 -- fgbio UMI extraction (mode: ${UMI_MODE})"
     if ckpt_done "$SAMPLE" "06_copy_umi"; then log "Step 06 already done, skipping"
     else
+        # Resolve effective UMI mode (auto-detect if needed)
+        local _eff_umi_mode="$UMI_MODE"
+        if [[ "$_eff_umi_mode" == "auto" ]]; then
+            # find_fastqs was called in step 01; R1_FILES is populated
+            _eff_umi_mode=$(detect_umi_mode_for_sample "$SAMPLE")
+        fi
+        log "[${SAMPLE}] Step 06 effective UMI mode: ${_eff_umi_mode}"
+
         activate_tools fgbio
-        run_tool "CopyUmiFromReadName" \
-            fgbio --tmp-dir="${TMP}" --compression=1 --log-level=Warning \
-                CopyUmiFromReadName --input="${UBAM}" --output="${UBAM_UMI}"
+
+        if [[ "$_eff_umi_mode" == "header" ]]; then
+            # UMI is in read name header (e.g. fastp-processed FASTQs)
+            run_tool "CopyUmiFromReadName" \
+                fgbio --tmp-dir="${TMP}" --compression=1 --log-level=Warning \
+                    CopyUmiFromReadName --input="${UBAM}" --output="${UBAM_UMI}"
+
+        elif [[ "$_eff_umi_mode" == "inline" ]]; then
+            # UMI is physically in the read sequence (raw Twist / Illumina output)
+            # --read-structure: both R1 and R2 structures space-separated
+            # --molecular-index-tags ZA ZB: per-strand UMI tags
+            # --single-tag RX: combined UMI tag used by GroupReadsByUmi
+            local _rs1 _rs2
+            read -r _rs1 _rs2 <<< "$READ_STRUCTURE"
+            log "  Read structure: R1=${_rs1}  R2=${_rs2}"
+            run_tool "ExtractUmisFromBam" \
+                fgbio --tmp-dir="${TMP}" --compression=1 --log-level=Warning \
+                    ExtractUmisFromBam \
+                    --input="${UBAM}" --output="${UBAM_UMI}" \
+                    --read-structure "${_rs1}" "${_rs2}" \
+                    --molecular-index-tags ZA ZB \
+                    --single-tag RX
+        else
+            die "[${SAMPLE}] Unknown UMI mode: ${_eff_umi_mode}. Use auto, header, or inline."
+        fi
+
         check_output "$UBAM_UMI" "UMI-tagged unaligned BAM"
 
         activate_tools samtools
         local first_rx
         first_rx=$(samtools view "${UBAM_UMI}" | head -1 \
                    | grep -o 'RX:Z:[^[:space:]]*' || true)
-        [[ -n "$first_rx" ]] \
-            || die "[${SAMPLE}] No RX tags found. Check read names end with ':UMI1+UMI2'."
-        log "[${SAMPLE}] RX tag verified: ${first_rx}"
+        if [[ -n "$first_rx" ]]; then
+            log "[${SAMPLE}] RX tag verified: ${first_rx}"
+        else
+            die "[${SAMPLE}] No RX tags found after UMI extraction (mode: ${_eff_umi_mode})."
+        fi
         ckpt_mark "$SAMPLE" "06_copy_umi"
         do_intermediate_cleanup "step 06" "$UBAM"
     fi
@@ -1960,6 +2091,8 @@ main() {
     log "  Target BED             : ${TARGET_BED}"
     log "  Bait BED               : ${BAIT_BED:-[same as target]}"
     log "  Pipeline mode          : ${PIPELINE_MODE}"
+  log "  UMI mode               : ${UMI_MODE}$(  [[ "$UMI_MODE" == auto ]] && printf " (auto-detect at step 06)" )"
+  log "  Read structure         : ${READ_STRUCTURE}  (inline UMI mode only)"
     log "  Error rate analysis    : ${DO_ERROR_RATE}"
     log "  Threads (total)        : ${THREADS}"
     local _eff=$(( THREADS / PARALLEL_SAMPLES ))
