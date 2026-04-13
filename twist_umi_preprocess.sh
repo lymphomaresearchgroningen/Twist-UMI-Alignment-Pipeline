@@ -1,9 +1,31 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_preprocess.sh                                              v2.0.6
+# twist_umi_preprocess.sh                                              v2.0.7
 #
 # FASTQ (demultiplexed, PE150) -> consensus OR UMI-aware-deduplicated BAM
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
+#
+# CHANGES IN v2.0.7:
+#
+#   FIX — ExtractUmisFromBam: "Empty argument given" / _rs2 always empty
+#     Root cause: the script sets IFS=$'\n\t' globally (safe word-splitting
+#     default for all array operations). The bare "read -r _rs1 _rs2"
+#     inherits this IFS and does NOT split on spaces, so the entire
+#     READ_STRUCTURE string "5M2S+T 5M2S+T" was assigned to _rs1 and _rs2
+#     was left empty. fgbio then received --read-structure "5M2S+T 5M2S+T" ""
+#     and rejected the empty string with "Empty argument given."
+#
+#     Fix: use IFS=' ' read -ra _rs_arr to split on space (prefix IFS
+#     overrides the global IFS for this single read call only). The read
+#     structures are stored in an array and passed as "${_rs_arr[@]}" so
+#     each structure is a separate argument, consistent with fgbio's
+#     ReadStructure+ (one-or-more) argument specification.
+#
+#     Per Twist Tech Note DOC-001337 and GenomeScan delivery notes:
+#       Twist UMI adapter = 5 bp UMI + 2 bp skip + template
+#       Read structure for both R1 and R2: 5M2S+T
+#     The default READ_STRUCTURE="5M2S+T 5M2S+T" (two structures,
+#     space-separated) is correct. No user action needed.
 #
 # CHANGES IN v2.0.6:
 #
@@ -144,7 +166,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.6"
+readonly SCRIPT_VERSION="2.0.7"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
@@ -1402,17 +1424,22 @@ process_sample() {
 
         elif [[ "$_eff_umi_mode" == "inline" ]]; then
             # UMI is physically in the read sequence (raw Twist / Illumina output)
-            # --read-structure: both R1 and R2 structures space-separated
+            # --read-structure: one argument per read (R1 and R2).
+            # IFS NOTE: the script sets IFS=$'\n\t' globally so spaces
+            # are not field separators. Use "IFS=' ' read -ra" to split
+            # READ_STRUCTURE on spaces for this one call only.
             # --molecular-index-tags ZA ZB: per-strand UMI tags
-            # --single-tag RX: combined UMI tag used by GroupReadsByUmi
-            local _rs1 _rs2
-            read -r _rs1 _rs2 <<< "$READ_STRUCTURE"
-            log "  Read structure: R1=${_rs1}  R2=${_rs2}"
+            # --single-tag RX: combined UMI tag consumed by GroupReadsByUmi
+            local -a _rs_arr=()
+            IFS=' ' read -ra _rs_arr <<< "$READ_STRUCTURE"
+            [[ ${#_rs_arr[@]} -ge 1 ]] \
+                || die "[${SAMPLE}] READ_STRUCTURE is empty. Expected e.g. '5M2S+T 5M2S+T'"
+            log "  Read structures (${#_rs_arr[@]}): ${_rs_arr[*]}"
             run_tool "ExtractUmisFromBam" \
                 fgbio --tmp-dir="${TMP}" --compression=1 --log-level=Warning \
                     ExtractUmisFromBam \
                     --input="${UBAM}" --output="${UBAM_UMI}" \
-                    --read-structure "${_rs1}" "${_rs2}" \
+                    --read-structure "${_rs_arr[@]}" \
                     --molecular-index-tags ZA ZB \
                     --single-tag RX
         else
