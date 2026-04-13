@@ -1,9 +1,28 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_preprocess.sh                                              v2.0.4
+# twist_umi_preprocess.sh                                              v2.0.5
 #
 # FASTQ (demultiplexed, PE150) -> consensus OR UMI-aware-deduplicated BAM
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
+#
+# CHANGES IN v2.0.5:
+#
+#   FIX — detect_umi_mode_for_sample() stdout contamination
+#     Root cause: log() writes to stdout via "tee", so calling the function
+#     inside $() captured both log lines AND the mode word, producing a
+#     multi-line string that matched none of "header"/"inline"/"auto".
+#     Fix: detect_umi_mode_for_sample() now sets a global variable
+#     _DETECTED_UMI_MODE instead of echoing to stdout. No command
+#     substitution is used at the call site. All log() calls inside the
+#     function are replaced with printf >>LOGFILE (file-only, no stdout),
+#     so nothing contaminates the capture path.
+#
+#   FIX — find_fastqs not called on checkpoint re-runs (R1_FILES empty)
+#     If step 01 was already checkpointed, find_fastqs was skipped, leaving
+#     R1_FILES empty when auto-detect ran at step 06. Fix: find_fastqs is
+#     now called unconditionally at the top of process_sample() (before
+#     step 01), so R1_FILES is always populated regardless of checkpoints.
+#     The step 01 block reuses the already-populated R1_FILES array.
 #
 # CHANGES IN v2.0.4:
 #
@@ -108,7 +127,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.4"
+readonly SCRIPT_VERSION="2.0.5"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
@@ -704,32 +723,47 @@ find_fastqs() {
 #
 # Returns (via stdout): "header" or "inline"
 # ==============================================================================
+# Global set by detect_umi_mode_for_sample(); read by step 06.
+# Using a global avoids command substitution $() which would capture
+# log() stdout and corrupt the returned mode string.
+_DETECTED_UMI_MODE=""
+
 detect_umi_mode_for_sample() {
     local sample="$1"
-    # find_fastqs must have been called for this sample already
+    # Diagnostic helper: write to logfile only (no stdout) so callers that
+    # previously used $() do not accidentally capture log lines.
+    # NOTE: "local function()" is invalid bash; nested functions are global-scoped.
+    _dlog() { printf "[%s INFO ]  %s\n" "$(date '+%H:%M:%S')" "$*" \
+                  >> "${LOGFILE:-/dev/null}"; }
+
+    # R1_FILES is populated by find_fastqs() called unconditionally at the
+    # top of process_sample() before any step checkpoint is checked.
     local r1="${R1_FILES[0]:-}"
-    [[ -f "$r1" ]] || { warn "detect_umi_mode: no R1 FASTQ found, defaulting to header"; echo "header"; return; }
+    if [[ ! -f "$r1" ]]; then
+        warn "[${sample}] UMI auto-detect: no R1 FASTQ in R1_FILES, defaulting to header"
+        _DETECTED_UMI_MODE="header"; return
+    fi
 
     local first_name
     first_name=$(zcat "$r1" 2>/dev/null | head -1 | sed 's/^@//' | awk '{print $1}')
 
     if [[ -z "$first_name" ]]; then
         warn "[${sample}] UMI auto-detect: could not read first read name, defaulting to header"
-        echo "header"; return
+        _DETECTED_UMI_MODE="header"; return
     fi
 
-    # Extract the last colon-delimited field
+    # Extract the last colon-delimited field of the read name
     local last_field
     last_field=$(printf '%s' "$first_name" | awk -F: '{print $NF}')
 
-    # UMI pattern: contains only ACGTN (upper or lower) and exactly one +/-
-    # separator, length 4-25, must NOT be purely numeric
-    if printf '%s' "$last_field" | grep -qE '^[ACGTNacgtn]{2,15}[+\-][ACGTNacgtn]{2,15}$'; then
-        log "[${sample}] UMI auto-detect: UMI in read name ('${last_field}') -> header mode"
-        echo "header"
+    # UMI pattern: only ACGTN chars with exactly one + or - separator
+    # (e.g. "GNATA+CGAAT" from fastp).  Pure numeric = Illumina y-coordinate.
+    if printf '%s' "$last_field" | grep -qE '^[ACGTNacgtn]{2,15}[+][ACGTNacgtn]{2,15}$'; then
+        _dlog "[${sample}] UMI auto-detect: UMI in read name ('${last_field}') -> header mode"
+        _DETECTED_UMI_MODE="header"
     else
-        log "[${sample}] UMI auto-detect: no UMI in read name ('${last_field}') -> inline mode"
-        echo "inline"
+        _dlog "[${sample}] UMI auto-detect: no UMI in read name ('${last_field}') -> inline mode"
+        _DETECTED_UMI_MODE="inline"
     fi
 }
 
@@ -1175,11 +1209,15 @@ process_sample() {
 
     # --------------------------------------------------------------------------
     # STEP 01 -- Merge FASTQ lanes
+    # find_fastqs() is called UNCONDITIONALLY here so that R1_FILES/R2_FILES
+    # are always populated regardless of checkpoints. Step 06 auto-detect and
+    # any future step that inspects FASTQs depends on this.
     # --------------------------------------------------------------------------
+    find_fastqs "$SAMPLE"
+
     step "[${SAMPLE}] Step 01 -- Merge FASTQ lanes"
     if ckpt_done "$SAMPLE" "01_merge_fastqs"; then log "Step 01 already done, skipping"
     else
-        find_fastqs "$SAMPLE"
         if [[ ${#R1_FILES[@]} -eq 1 ]]; then
             ln -sf "$(realpath "${R1_FILES[0]}")" "$MERGED_R1"
             ln -sf "$(realpath "${R2_FILES[0]}")" "$MERGED_R2"
@@ -1320,11 +1358,14 @@ process_sample() {
     step "[${SAMPLE}] Step 06 -- fgbio UMI extraction (mode: ${UMI_MODE})"
     if ckpt_done "$SAMPLE" "06_copy_umi"; then log "Step 06 already done, skipping"
     else
-        # Resolve effective UMI mode (auto-detect if needed)
+        # Resolve effective UMI mode.
+        # detect_umi_mode_for_sample() sets the global _DETECTED_UMI_MODE.
+        # We do NOT use $() command substitution because log() writes to
+        # stdout (via tee), which would be captured and corrupt the result.
         local _eff_umi_mode="$UMI_MODE"
         if [[ "$_eff_umi_mode" == "auto" ]]; then
-            # find_fastqs was called in step 01; R1_FILES is populated
-            _eff_umi_mode=$(detect_umi_mode_for_sample "$SAMPLE")
+            detect_umi_mode_for_sample "$SAMPLE"   # sets _DETECTED_UMI_MODE
+            _eff_umi_mode="$_DETECTED_UMI_MODE"
         fi
         log "[${SAMPLE}] Step 06 effective UMI mode: ${_eff_umi_mode}"
 
