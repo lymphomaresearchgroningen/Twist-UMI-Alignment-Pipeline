@@ -1,9 +1,26 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_preprocess.sh                                              v2.0.5
+# twist_umi_preprocess.sh                                              v2.0.6
 #
 # FASTQ (demultiplexed, PE150) -> consensus OR UMI-aware-deduplicated BAM
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
+#
+# CHANGES IN v2.0.6:
+#
+#   FIX — Silent SIGPIPE crash in detect_umi_mode_for_sample() under set -euo pipefail
+#     Root cause: "zcat file | head -1 | sed | awk" — when head exits after
+#     reading one line, zcat receives SIGPIPE and exits with status 141.
+#     With "set -euo pipefail" active, any non-zero status in a pipeline
+#     causes immediate subshell exit with no error message, explaining why
+#     the sample log was empty after the step 06 header.
+#     Fix: the detect function now temporarily disables pipefail with
+#     "set +o pipefail" before the zcat|head pipeline and restores it
+#     immediately after. This is safe because the result is assigned to a
+#     local variable and checked explicitly for emptiness on the next line.
+#
+#   FIX — Same SIGPIPE risk in step 06 RX-tag verification
+#     "samtools view BAM | head -1 | grep RX" has the same SIGPIPE pattern.
+#     Fixed with the same set +o pipefail / set -o pipefail guard.
 #
 # CHANGES IN v2.0.5:
 #
@@ -127,7 +144,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.5"
+readonly SCRIPT_VERSION="2.0.6"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
@@ -730,9 +747,8 @@ _DETECTED_UMI_MODE=""
 
 detect_umi_mode_for_sample() {
     local sample="$1"
-    # Diagnostic helper: write to logfile only (no stdout) so callers that
-    # previously used $() do not accidentally capture log lines.
-    # NOTE: "local function()" is invalid bash; nested functions are global-scoped.
+    # Diagnostic helper: writes to logfile only (no stdout).
+    # "local function()" is invalid bash; nested functions are global-scoped.
     _dlog() { printf "[%s INFO ]  %s\n" "$(date '+%H:%M:%S')" "$*" \
                   >> "${LOGFILE:-/dev/null}"; }
 
@@ -744,8 +760,15 @@ detect_umi_mode_for_sample() {
         _DETECTED_UMI_MODE="header"; return
     fi
 
+    # Read the first read name from the FASTQ.
+    # SIGPIPE guard: "zcat | head -1" causes zcat to exit with SIGPIPE (141)
+    # when head closes the pipe after reading one line. Under set -euo pipefail
+    # this kills the subshell silently. We disable pipefail for this one
+    # pipeline only and re-enable it immediately after.
     local first_name
-    first_name=$(zcat "$r1" 2>/dev/null | head -1 | sed 's/^@//' | awk '{print $1}')
+    set +o pipefail
+    first_name=$(zcat "$r1" 2>/dev/null | head -1 | sed 's/^@//' | awk '{print $1}') || true
+    set -o pipefail
 
     if [[ -z "$first_name" ]]; then
         warn "[${sample}] UMI auto-detect: could not read first read name, defaulting to header"
@@ -756,8 +779,8 @@ detect_umi_mode_for_sample() {
     local last_field
     last_field=$(printf '%s' "$first_name" | awk -F: '{print $NF}')
 
-    # UMI pattern: only ACGTN chars with exactly one + or - separator
-    # (e.g. "GNATA+CGAAT" from fastp).  Pure numeric = Illumina y-coordinate.
+    # UMI pattern: only ACGTN chars with exactly one + separator
+    # (e.g. "GNATA+CGAAT" from fastp). Pure numeric = Illumina y-coordinate.
     if printf '%s' "$last_field" | grep -qE '^[ACGTNacgtn]{2,15}[+][ACGTNacgtn]{2,15}$'; then
         _dlog "[${sample}] UMI auto-detect: UMI in read name ('${last_field}') -> header mode"
         _DETECTED_UMI_MODE="header"
@@ -1400,8 +1423,13 @@ process_sample() {
 
         activate_tools samtools
         local first_rx
+        # SIGPIPE guard: samtools view | head -1 causes samtools to exit
+        # with SIGPIPE (141) under set -euo pipefail. Disable pipefail for
+        # this pipeline only.
+        set +o pipefail
         first_rx=$(samtools view "${UBAM_UMI}" | head -1 \
                    | grep -o 'RX:Z:[^[:space:]]*' || true)
+        set -o pipefail
         if [[ -n "$first_rx" ]]; then
             log "[${SAMPLE}] RX tag verified: ${first_rx}"
         else
