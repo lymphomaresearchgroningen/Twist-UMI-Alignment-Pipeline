@@ -1,10 +1,35 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_preprocess.sh                                              v2.0.8
+# twist_umi_preprocess.sh                                              v2.0.9
 #
 # FASTQ (demultiplexed, PE150) -> consensus OR UMI-aware-deduplicated BAM
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
 # AUTHOR:   Nick Veltmaat
+#
+# CHANGES IN v2.0.9:
+#
+#   FIX — YAML parse error in multiqc_config.yaml (MultiQC not produced)
+#     Root cause A: _PIPELINE_CMD was captured as "$(basename $0) $*".
+#     The script sets IFS=$'\n\t', so $* joins arguments with newlines.
+#     The YAML block scalar "report_comment: >" requires all continuation
+#     lines to be indented; unindented lines at column 1 break the parser.
+#     Fix: command is now captured with printf '%s ' "$@" which always
+#     joins with spaces, producing a single-line string independent of IFS.
+#     The YAML report_comment field uses a plain quoted single-line string.
+#
+#   FIX — Sample names in MultiQC lost step information
+#     Root cause B: extra_fn_clean_exts contained "_pre", "_post",
+#     "_aligned", "_final" — exactly the suffixes that identify which
+#     pipeline step a file belongs to. Stripping them caused MultiQC to
+#     display every metric under the bare sample ID, making it impossible
+#     to distinguish pre/post/aligned/final. Those stage suffixes must
+#     be KEPT in the sample name.
+#     Fix: removed all stage suffixes from extra_fn_clean_exts. Only
+#     file-type descriptors (.hs_metrics, .samtools_stats, etc.) that do
+#     not convey step information are stripped. Stage suffixes (_pre,
+#     _aligned, _final) are intentionally preserved so MultiQC shows e.g.
+#     "105689-001-001_1_pre" vs "105689-001-001_1_final" as distinct rows,
+#     making it immediately clear at which step each metric was collected.
 #
 # CHANGES IN v2.0.8:
 #
@@ -211,7 +236,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.8"
+readonly SCRIPT_VERSION="2.0.9"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
@@ -2367,21 +2392,22 @@ process_sample() {
 generate_multiqc_config() {
     local cfg="${OUTPUT_DIR}/qc/multiqc_config.yaml"
     log "Generating MultiQC config: ${cfg}"
-    cat > "$cfg" <<MQCEOF
-title: "Twist UMI Pipeline QC Report"
-subtitle: "Pipeline v${SCRIPT_VERSION} | Author: ${SCRIPT_AUTHOR}"
-report_comment: >
-  Run command: ${_PIPELINE_CMD}
-  Started: ${SCRIPT_START}
-  Output dir: ${OUTPUT_DIR}
-  Mode: ${PIPELINE_MODE} | BQSR: ${DO_BQSR} | Error rate: ${DO_ERROR_RATE}
 
-# Strip stage suffixes so all metrics for one sample group under the same ID
+    # Build a safe single-line run-info string (no newlines, no special YAML chars)
+    local _run_info
+    _run_info="mode=${PIPELINE_MODE} bqsr=${DO_BQSR} error_rate=${DO_ERROR_RATE} started=${SCRIPT_START} out=${OUTPUT_DIR}"
+
+    # NOTE: stage suffixes (_pre, _aligned, _final) are intentionally NOT listed
+    # in extra_fn_clean_exts. Keeping them means MultiQC shows e.g.
+    # "105689-001-001_1_pre" vs "105689-001-001_1_final", making it clear at
+    # which pipeline step each metric was collected.
+    # Only file-type descriptors that carry no step information are stripped.
+    cat > "$cfg" <<MQCEOF
+title: "Twist UMI Pipeline v${SCRIPT_VERSION} - QC Report"
+subtitle: "Author: ${SCRIPT_AUTHOR}"
+report_comment: "Run: ${_PIPELINE_CMD} | ${_run_info}"
+
 extra_fn_clean_exts:
-  - "_pre"
-  - "_post"
-  - "_aligned"
-  - "_final"
   - ".hs_metrics"
   - ".alignment_summary_metrics"
   - ".insert_size_metrics"
@@ -2391,8 +2417,9 @@ extra_fn_clean_exts:
   - ".cutadapt"
   - ".markdup_metrics"
   - ".per_target_coverage"
+  - ".error_rate_by_read_position"
+  - ".family_size_histogram"
 
-# Picard: show all columns, no coverage cap truncation warning
 picard_config:
   general_stats_cols:
     - MEAN_COVERAGE
@@ -2402,12 +2429,10 @@ picard_config:
     - FOLD_ENRICHMENT
     - PCT_USABLE_BASES_ON_TARGET
 
-# samtools: show both aligned and final stats
 samtools_config:
   general_stats:
     - percentage_aligned
 
-# FastQC: show all
 fastqc_config:
   status_checks: true
 
@@ -2420,7 +2445,8 @@ MQCEOF
 # ==============================================================================
 main() {
     # Capture full invocation command before parse_args consumes $@
-    _PIPELINE_CMD="$(basename "$0") $*"
+    # Use printf to join args with spaces regardless of IFS (which is \n\t globally).
+    _PIPELINE_CMD="$(basename "$0") $(printf '%s ' "$@")"
     parse_args "$@"
 
     mkdir -p "${OUTPUT_DIR}" "${OUTPUT_DIR}/logs" "${OUTPUT_DIR}/tmp" "${OUTPUT_DIR}/qc"
