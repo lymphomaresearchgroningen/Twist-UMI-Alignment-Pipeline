@@ -1,9 +1,54 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_preprocess.sh                                              v2.0.7
+# twist_umi_preprocess.sh                                              v2.0.8
 #
 # FASTQ (demultiplexed, PE150) -> consensus OR UMI-aware-deduplicated BAM
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
+# AUTHOR:   Nick Veltmaat
+#
+# CHANGES IN v2.0.8:
+#
+#   FIX — COVERAGE_CAP: median target coverage always reported as 200.0X
+#     picard CollectHsMetrics defaults COVERAGE_CAP=200.  All base counts
+#     above 200x are capped at 200 before computing per-base statistics,
+#     so median/mean coverage is always <= 200x regardless of actual depth.
+#     For a targeted panel (often 300-1000x) this produces a constant 200.0X.
+#     Fix: COVERAGE_CAP=100000 added to every CollectHsMetrics call.
+#
+#   NEW — Author: Nick Veltmaat
+#     Added to script header, config log, HTML flowchart, MultiQC report.
+#
+#   NEW — Full sbatch/bash command logged
+#     The exact invocation command is captured and written to the pipeline log
+#     and to the HTML flowchart, making runs fully reproducible.
+#
+#   NEW — QC file naming clarified with stage suffixes
+#     alignment_summary_metrics.txt  ? alignment_summary_metrics_pre.txt
+#     insert_size_metrics.txt        ? insert_size_metrics_pre.txt
+#     insert_size_histogram.pdf      ? insert_size_histogram_pre.pdf
+#     samtools_stats.txt             ? samtools_stats_aligned.txt
+#     (new) alignment_summary_metrics_final.txt  on FINAL_BAM
+#     (new) insert_size_metrics_final.txt        on FINAL_BAM
+#     (new) samtools_stats_final.txt             on FINAL_BAM
+#     MultiQC config strips stage suffixes so samples still group by ID.
+#
+#   NEW — Additional QC steps
+#     07b: FastQC on align FASTQs after SamToFastq (bg during bwa step 08)
+#     15b: FastQC on consensus FASTQs after SamToFastq (bg during bwa step 16,
+#          consensus mode only)
+#     22a: CollectAlignmentSummaryMetrics on FINAL_BAM (bg, parallel with 19+20)
+#     22b: CollectInsertSizeMetrics on FINAL_BAM (bg, parallel with 19+20)
+#     22c: samtools stats on FINAL_BAM (bg, parallel with 19+20)
+#
+#   NEW — More granular checkpoints for step 12
+#     12_aln_metrics split into 12_aln_summary and 12_insert_size.
+#     In sequential mode, each can be retried independently on re-run.
+#     In bg mode, both share one subshell but get separate checkpoint marks.
+#
+#   NEW — MultiQC config generated per run
+#     {output-dir}/qc/multiqc_config.yaml written before MultiQC runs.
+#     Sets title + author, run command, extra_fn_clean_exts for stage
+#     suffixes, picard/samtools module settings.
 #
 # CHANGES IN v2.0.7:
 #
@@ -166,10 +211,11 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.7"
+readonly SCRIPT_VERSION="2.0.8"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
+readonly SCRIPT_AUTHOR="Nick Veltmaat"
 
 # -- Thread / memory defaults --------------------------------------------------
 THREADS="${SLURM_CPUS_PER_TASK:-8}"
@@ -999,7 +1045,9 @@ generate_flowchart() {
 | Parameter | Value |
 |-----------|-------|
 | Version | ${SCRIPT_VERSION} |
+| Author | ${SCRIPT_AUTHOR} |
 | Generated | $(date '+%Y-%m-%dT%H:%M:%S') |
+| Command | `${_PIPELINE_CMD}` |
 | Mode | ${mode_label} |
 | BQSR | ${DO_BQSR} |
 | ErrorRateByReadPosition | ${DO_ERROR_RATE} |
@@ -1116,11 +1164,15 @@ MDHEADER
 <body>
 <h1>Pipeline Flowchart &mdash; v${SCRIPT_VERSION}</h1>
 <p class="subtitle">
+  <strong>${SCRIPT_AUTHOR}</strong> &nbsp;|&nbsp;
   Generated: $(date '+%Y-%m-%dT%H:%M:%S') &nbsp;|&nbsp;
   Mode: <strong>${mode_label}</strong> &nbsp;|&nbsp;
   Parallel samples: ${PARALLEL_SAMPLES} &nbsp;|&nbsp;
   Threads: ${THREADS} &nbsp;|&nbsp;
   Java heap: ${JAVA_MEM}
+</p>
+<p class="subtitle" style="font-size:11px;color:#999;word-break:break-all">
+  <strong>Command:</strong> ${_PIPELINE_CMD}
 </p>
 
 <div class="card">
@@ -1482,6 +1534,22 @@ process_sample() {
     fi
 
     # --------------------------------------------------------------------------
+    # STEP 07b -- FastQC on alignment FASTQs [background during step 08]
+    # Both ALIGN_R1/R2 read-only; FastQC (~1-3 min) always finishes before
+    # bwa mem (~5-30 min). Wait before do_intermediate_cleanup of ALIGN files.
+    # Skip automatically if step 08 is already done (files may be cleaned up).
+    # --------------------------------------------------------------------------
+    local need07b=true
+    ckpt_done "$SAMPLE" "07b_fastqc_align" && need07b=false || true
+    ckpt_done "$SAMPLE" "08_align"          && need07b=false || true
+    if [[ "$need07b" == true && -f "$ALIGN_R1" ]]; then
+        activate_tools fastqc
+        local bg07b_log="${TMP}/bg_07b_fastqc_align.log"
+        bg_submit "FastQC align FASTQs" "$bg07b_log" \
+            fastqc --quiet --threads 2 --outdir "$QC" "$ALIGN_R1" "$ALIGN_R2"
+    fi
+
+    # --------------------------------------------------------------------------
     # STEP 08 -- bwa mem -Y -K + samtools sort
     # --------------------------------------------------------------------------
     step "[${SAMPLE}] Step 08 -- bwa mem + samtools sort"
@@ -1499,7 +1567,15 @@ process_sample() {
         || die "[${SAMPLE}] bwa mem | samtools sort failed"
         check_output "$ALIGNED_BAM" "aligned BAM"
         ckpt_mark "$SAMPLE" "08_align"
-        do_intermediate_cleanup "step 08" "$ALIGN_R1" "$ALIGN_R2"
+        # Wait for FastQC 07b before removing ALIGN FASTQs
+        if [[ "$need07b" == true && ${#_BG_PIDS[@]} -gt 0 ]]; then
+            if bg_wait_all --nonfatal; then
+                ckpt_mark "$SAMPLE" "07b_fastqc_align"
+            else
+                warn "[${SAMPLE}] FastQC align FASTQs (07b) failed (non-fatal)"
+            fi
+        fi
+        do_intermediate_cleanup "step 07b+08" "$ALIGN_R1" "$ALIGN_R2"
     fi
 
     # --------------------------------------------------------------------------
@@ -1512,7 +1588,7 @@ process_sample() {
         ckpt_clear "$SAMPLE" "08b_samtools_stats"
         local bg08b_log="${TMP}/bg_08b_stats.log"
         local _bam_for_stats="${ALIGNED_BAM}"
-        local _stats_out="${QC}/${SAMPLE}.samtools_stats.txt"
+        local _stats_out="${QC}/${SAMPLE}.samtools_stats_aligned.txt"
         local _mod_sam_local="$MOD_SAMTOOLS"
         local _base_mod_local="$BASE_MODULES"
         log "  -> samtools stats [background]"
@@ -1552,10 +1628,10 @@ process_sample() {
     # Wait for samtools stats (step 08b)
     if [[ "$need08b" == true ]]; then
         if bg_wait_all --nonfatal; then
-            check_output "${QC}/${SAMPLE}.samtools_stats.txt" "samtools stats"
+            check_output "${QC}/${SAMPLE}.samtools_stats_aligned.txt" "samtools stats"
             ckpt_mark "$SAMPLE" "08b_samtools_stats"
         else
-            warn "[${SAMPLE}] samtools stats (step 08b) failed -- will retry on re-run"
+            warn "[${SAMPLE}] samtools stats aligned (step 08b) failed -- will retry on re-run"
         fi
         _BG_PIDS=(); _BG_NAMES=(); _BG_LOGS=()
     fi
@@ -1614,9 +1690,13 @@ process_sample() {
     #   dedup     -> 13D: picard MarkDuplicates (UMI-aware, duplex,
     #                     BARCODE_TAG=RX, DUPLEX_UMI=true, REMOVE_DUPLICATES=true)
     # --------------------------------------------------------------------------
-    local need11=true need12=true need12b=false need13=true
+    local need11=true need12_aln=true need12_ins=true need12b=false need13=true
     ckpt_done "$SAMPLE" "11_hs_metrics_pre" && need11=false || true
-    ckpt_done "$SAMPLE" "12_aln_metrics"    && need12=false || true
+    ckpt_done "$SAMPLE" "12_aln_summary"    && need12_aln=false || true
+    ckpt_done "$SAMPLE" "12_insert_size"    && need12_ins=false || true
+    # need12: combined trigger for bg mode (runs one subshell for both)
+    local need12=false
+    [[ "$need12_aln" == true || "$need12_ins" == true ]] && need12=true
     if [[ "$DO_ERROR_RATE" == true ]]; then
         need12b=true
         ckpt_done "$SAMPLE" "12b_error_rate_pre" && need12b=false || true
@@ -1658,22 +1738,23 @@ process_sample() {
                     BAIT_INTERVALS="${BAIT_INTERVAL_LIST}" \
                     TARGET_INTERVALS="${TARGET_INTERVAL_LIST}" \
                     PER_TARGET_COVERAGE="${QC}/${SAMPLE}.per_target_coverage_pre.txt" \
-                    VALIDATION_STRINGENCY=SILENT TMP_DIR="${TMP}" VERBOSITY=WARNING
+                    VALIDATION_STRINGENCY=SILENT TMP_DIR="${TMP}" VERBOSITY=WARNING \
+                    COVERAGE_CAP=100000
             fi
 
             if [[ "$need12" == true ]]; then
                 java -Xmx"${JAVA_MEM}" -jar "${EBR_PICARD}/picard.jar" \
                     CollectAlignmentSummaryMetrics \
                     I="${PRE_CONS_BAM}" \
-                    O="${QC}/${SAMPLE}.alignment_summary_metrics.txt" \
+                    O="${QC}/${SAMPLE}.alignment_summary_metrics_pre.txt" \
                     R="${REFERENCE}" VALIDATION_STRINGENCY=LENIENT \
                     TMP_DIR="${TMP}" VERBOSITY=WARNING
                 load_r_module || true
                 java -Xmx"${JAVA_MEM}" -jar "${EBR_PICARD}/picard.jar" \
                     CollectInsertSizeMetrics \
                     I="${PRE_CONS_BAM}" \
-                    O="${QC}/${SAMPLE}.insert_size_metrics.txt" \
-                    H="${QC}/${SAMPLE}.insert_size_histogram.pdf" \
+                    O="${QC}/${SAMPLE}.insert_size_metrics_pre.txt" \
+                    H="${QC}/${SAMPLE}.insert_size_histogram_pre.pdf" \
                     TMP_DIR="${TMP}" VERBOSITY=WARNING 2>&1 || \
                     printf "[WARN] InsertSizeMetrics non-fatal failure\n"
             fi
@@ -1742,7 +1823,10 @@ process_sample() {
                 check_output "${QC}/${SAMPLE}.hs_metrics_pre.txt" "pre HsMetrics"
                 ckpt_mark "$SAMPLE" "11_hs_metrics_pre"
             }
-            [[ "$need12" == true ]] && ckpt_mark "$SAMPLE" "12_aln_metrics"
+            if [[ "$need12" == true ]]; then
+                ckpt_mark "$SAMPLE" "12_aln_summary"
+                ckpt_mark "$SAMPLE" "12_insert_size"
+            fi
             if [[ "$DO_ERROR_RATE" == true && "$need12b" == true ]]; then
                 local _errpre_out="${QC}/${SAMPLE}.pre.error_rate_by_read_position.txt"
                 if [[ -f "$_errpre_out" && -s "$_errpre_out" ]]; then
@@ -1786,35 +1870,42 @@ process_sample() {
                     BAIT_INTERVALS="${BAIT_INTERVAL_LIST}" \
                     TARGET_INTERVALS="${TARGET_INTERVAL_LIST}" \
                     PER_TARGET_COVERAGE="${QC}/${SAMPLE}.per_target_coverage_pre.txt" \
-                    VALIDATION_STRINGENCY=SILENT
+                    VALIDATION_STRINGENCY=SILENT COVERAGE_CAP=100000
             check_output "${QC}/${SAMPLE}.hs_metrics_pre.txt" "pre HsMetrics"
             ckpt_mark "$SAMPLE" "11_hs_metrics_pre"
         else log "[${SAMPLE}] Step 11 -- already done"; fi
 
-        if [[ "$need12" == true ]]; then
-            step "[${SAMPLE}] Step 12 -- picard AlignmentSummary + InsertSize"
-            ckpt_clear "$SAMPLE" "12_aln_metrics"
+        if [[ "$need12_aln" == true ]]; then
+            step "[${SAMPLE}] Step 12a -- picard CollectAlignmentSummaryMetrics (pre)"
+            ckpt_clear "$SAMPLE" "12_aln_summary"
             activate_tools picard
-            run_tool "CollectAlignmentSummaryMetrics" \
+            run_tool "CollectAlignmentSummaryMetrics (pre)" \
                 picard_common CollectAlignmentSummaryMetrics \
                     I="${PRE_CONS_BAM}" \
-                    O="${QC}/${SAMPLE}.alignment_summary_metrics.txt" \
+                    O="${QC}/${SAMPLE}.alignment_summary_metrics_pre.txt" \
                     R="${REFERENCE}" VALIDATION_STRINGENCY=LENIENT
-            check_output "${QC}/${SAMPLE}.alignment_summary_metrics.txt" "AlignmentSummaryMetrics"
+            check_output "${QC}/${SAMPLE}.alignment_summary_metrics_pre.txt" "AlignmentSummaryMetrics"
+            ckpt_mark "$SAMPLE" "12_aln_summary"
+        else log "[${SAMPLE}] Step 12a (AlignmentSummary) -- already done"; fi
+
+        if [[ "$need12_ins" == true ]]; then
+            step "[${SAMPLE}] Step 12b -- picard CollectInsertSizeMetrics (pre)"
+            ckpt_clear "$SAMPLE" "12_insert_size"
+            activate_tools picard
             local r_available=false
             load_r_module && r_available=true
             log "  -> CollectInsertSizeMetrics (R: ${r_available})"
             if picard_common CollectInsertSizeMetrics \
                     I="${PRE_CONS_BAM}" \
-                    O="${QC}/${SAMPLE}.insert_size_metrics.txt" \
-                    H="${QC}/${SAMPLE}.insert_size_histogram.pdf" \
+                    O="${QC}/${SAMPLE}.insert_size_metrics_pre.txt" \
+                    H="${QC}/${SAMPLE}.insert_size_histogram_pre.pdf" \
                     >> "${LOGFILE}" 2>&1; then
                 log "  [OK] CollectInsertSizeMetrics"
+                ckpt_mark "$SAMPLE" "12_insert_size"
             else
                 warn "[${SAMPLE}] CollectInsertSizeMetrics non-zero (R unavail or too few reads)"
             fi
-            ckpt_mark "$SAMPLE" "12_aln_metrics"
-        else log "[${SAMPLE}] Step 12 -- already done"; fi
+        else log "[${SAMPLE}] Step 12b (InsertSize) -- already done"; fi
 
         if [[ "$DO_ERROR_RATE" == true && "$need12b" == true ]]; then
             step "[${SAMPLE}] Step 12b -- fgbio ErrorRateByReadPosition (pre)"
@@ -1946,6 +2037,17 @@ process_sample() {
             ckpt_mark "$SAMPLE" "15_consensus_to_fastq"
         fi
 
+        # STEP 15b -- FastQC on consensus FASTQs [background during step 16]
+        local need15b=true
+        ckpt_done "$SAMPLE" "15b_fastqc_cons"     && need15b=false || true
+        ckpt_done "$SAMPLE" "16_align_consensus"  && need15b=false || true
+        if [[ "$need15b" == true && -f "$CONS_R1" ]]; then
+            activate_tools fastqc
+            local bg15b_log="${TMP}/bg_15b_fastqc_cons.log"
+            bg_submit "FastQC consensus FASTQs" "$bg15b_log" \
+                fastqc --quiet --threads 2 --outdir "$QC" "$CONS_R1" "$CONS_R2"
+        fi
+
         step "[${SAMPLE}] Step 16 -- bwa mem (consensus) + samtools sort"
         if ckpt_done "$SAMPLE" "16_align_consensus"; then log "Step 16 already done, skipping"
         else
@@ -1960,7 +2062,15 @@ process_sample() {
             || die "[${SAMPLE}] bwa mem (consensus) | samtools sort failed"
             check_output "$CONS_ALIGNED" "consensus aligned BAM"
             ckpt_mark "$SAMPLE" "16_align_consensus"
-            do_intermediate_cleanup "step 16" "$CONS_R1" "$CONS_R2"
+            # Wait for FastQC 15b before removing consensus FASTQs
+            if [[ "$need15b" == true && ${#_BG_PIDS[@]} -gt 0 ]]; then
+                if bg_wait_all --nonfatal; then
+                    ckpt_mark "$SAMPLE" "15b_fastqc_cons"
+                else
+                    warn "[${SAMPLE}] FastQC consensus FASTQs (15b) failed (non-fatal)"
+                fi
+            fi
+            do_intermediate_cleanup "step 15b+16" "$CONS_R1" "$CONS_R2"
         fi
 
         step "[${SAMPLE}] Step 17 -- picard MergeBamAlignment (consensus)"
@@ -2013,17 +2123,22 @@ process_sample() {
     # ErrorRateByReadPosition post (21); all read FINAL_BAM read-only.
     # ==========================================================================
     local need19=true need20=true need21=false
-    ckpt_done "$SAMPLE" "19_hs_metrics_post" && need19=false || true
-    ckpt_done "$SAMPLE" "20_flagstat"         && need20=false || true
+    local need22a=true need22b=true need22c=true
+    ckpt_done "$SAMPLE" "19_hs_metrics_post"        && need19=false  || true
+    ckpt_done "$SAMPLE" "20_flagstat"               && need20=false  || true
+    ckpt_done "$SAMPLE" "22a_aln_summary_final"     && need22a=false || true
+    ckpt_done "$SAMPLE" "22b_insert_size_final"     && need22b=false || true
+    ckpt_done "$SAMPLE" "22c_samtools_stats_final"  && need22c=false || true
     if [[ "$DO_ERROR_RATE" == true ]]; then
         need21=true
         ckpt_done "$SAMPLE" "21_error_rate_post" && need21=false || true
     fi
 
-    local post_label="19+20"
+    local post_label="19+20+22abc"
     [[ "$DO_ERROR_RATE" == true ]] && post_label+=" +21"
 
     if [[ "$need19" == true || "$need20" == true \
+          || "$need22a" == true || "$need22b" == true || "$need22c" == true \
           || ( "$DO_ERROR_RATE" == true && "$need21" == true ) ]]; then
         step "[${SAMPLE}] Steps ${post_label} -- post-final metrics [parallel]"
 
@@ -2059,7 +2174,8 @@ process_sample() {
                     PER_TARGET_COVERAGE="${_qc}/${_s}.per_target_coverage_post.txt" \
                     VALIDATION_STRINGENCY=SILENT \
                     TMP_DIR="${_tmp}" \
-                    VERBOSITY=WARNING
+                    VERBOSITY=WARNING \
+                    COVERAGE_CAP=100000
             ) >> "$bg19_log" 2>&1 &
             _BG_PIDS+=($!); _BG_NAMES+=("CollectHsMetrics post"); _BG_LOGS+=("$bg19_log")
         fi
@@ -2104,7 +2220,74 @@ process_sample() {
             _BG_PIDS+=($!); _BG_NAMES+=("ErrorRateByReadPosition post"); _BG_LOGS+=("$bg21_log")
         fi
 
-        local step19_ok=true step20_ok=true step21_ok=true i
+        # Steps 22a/22b/22c: metrics on FINAL_BAM (all background, all parallel)
+        local bg22a_log="${TMP}/bg_22a_aln_final.log"
+        local bg22b_log="${TMP}/bg_22b_ins_final.log"
+        local bg22c_log="${TMP}/bg_22c_stats_final.log"
+
+        if [[ "$need22a" == true ]]; then
+            ckpt_clear "$SAMPLE" "22a_aln_summary_final"
+            activate_tools picard
+            local _ebrp22="$EBROOTPICARD"
+            local _jmem22="$JAVA_MEM"
+            local _ref22="$REFERENCE"
+            local _qc22="$QC"
+            local _s22="$SAMPLE"
+            local _tmp22="$TMP"
+            log "  -> CollectAlignmentSummaryMetrics final [background]"
+            (
+                java -Xmx"${_jmem22}" -jar "${_ebrp22}/picard.jar" \
+                    CollectAlignmentSummaryMetrics \
+                    I="${FINAL_BAM}" \
+                    O="${_qc22}/${_s22}.alignment_summary_metrics_final.txt" \
+                    R="${_ref22}" VALIDATION_STRINGENCY=LENIENT \
+                    TMP_DIR="${_tmp22}" VERBOSITY=WARNING
+            ) >> "$bg22a_log" 2>&1 &
+            _BG_PIDS+=($!); _BG_NAMES+=("AlignmentSummaryMetrics final"); _BG_LOGS+=("$bg22a_log")
+        fi
+
+        if [[ "$need22b" == true ]]; then
+            ckpt_clear "$SAMPLE" "22b_insert_size_final"
+            activate_tools picard
+            local _ebrp22b="$EBROOTPICARD"
+            local _jmem22b="$JAVA_MEM"
+            local _qc22b="$QC"
+            local _s22b="$SAMPLE"
+            local _tmp22b="$TMP"
+            log "  -> CollectInsertSizeMetrics final [background]"
+            (
+                load_r_module 2>/dev/null || true
+                java -Xmx"${_jmem22b}" -jar "${_ebrp22b}/picard.jar" \
+                    CollectInsertSizeMetrics \
+                    I="${FINAL_BAM}" \
+                    O="${_qc22b}/${_s22b}.insert_size_metrics_final.txt" \
+                    H="${_qc22b}/${_s22b}.insert_size_histogram_final.pdf" \
+                    TMP_DIR="${_tmp22b}" VERBOSITY=WARNING 2>&1 || \
+                    printf "[WARN] InsertSizeMetrics final non-fatal\n"
+            ) >> "$bg22b_log" 2>&1 &
+            _BG_PIDS+=($!); _BG_NAMES+=("InsertSizeMetrics final"); _BG_LOGS+=("$bg22b_log")
+        fi
+
+        if [[ "$need22c" == true ]]; then
+            ckpt_clear "$SAMPLE" "22c_samtools_stats_final"
+            local _mod_sam22="$MOD_SAMTOOLS"
+            local _base_mod22="$BASE_MODULES"
+            local _qc22c="$QC"
+            local _s22c="$SAMPLE"
+            log "  -> samtools stats final [background]"
+            (
+                set -euo pipefail
+                module purge 2>/dev/null || true
+                # shellcheck disable=SC2086
+                [[ -n "$_base_mod22" ]] && module load $_base_mod22
+                module load "$_mod_sam22"
+                samtools stats "${FINAL_BAM}" > "${_qc22c}/${_s22c}.samtools_stats_final.txt"
+            ) >> "$bg22c_log" 2>&1 &
+            _BG_PIDS+=($!); _BG_NAMES+=("samtools stats final"); _BG_LOGS+=("$bg22c_log")
+        fi
+
+        local step19_ok=true step20_ok=true step21_ok=true
+        local step22a_ok=true step22b_ok=true step22c_ok=true i
         for i in "${!_BG_PIDS[@]}"; do
             local pid="${_BG_PIDS[$i]}" name="${_BG_NAMES[$i]}" bg_log="${_BG_LOGS[$i]}"
             if wait "$pid"; then
@@ -2112,9 +2295,12 @@ process_sample() {
             else
                 warn "  ${name} FAILED (non-fatal)"
                 case "$name" in
-                    "CollectHsMetrics post")                       step19_ok=false ;;
-                    "samtools flagstat"|"samtools idxstats")       step20_ok=false ;;
-                    "ErrorRateByReadPosition post")                step21_ok=false ;;
+                    "CollectHsMetrics post")          step19_ok=false  ;;
+                    "samtools flagstat"|"samtools idxstats") step20_ok=false ;;
+                    "ErrorRateByReadPosition post")   step21_ok=false  ;;
+                    "AlignmentSummaryMetrics final")  step22a_ok=false ;;
+                    "InsertSizeMetrics final")        step22b_ok=false ;;
+                    "samtools stats final")           step22c_ok=false ;;
                 esac
             fi
             [[ -f "$bg_log" ]] && { cat "$bg_log" >> "${LOGFILE}"; rm -f "$bg_log"; }
@@ -2142,6 +2328,23 @@ process_sample() {
                 warn "[${SAMPLE}] ErrorRateByReadPosition post failed (non-fatal)"
             fi
         fi
+        if [[ "$step22a_ok" == true && "$need22a" == true ]]; then
+            check_output "${QC}/${SAMPLE}.alignment_summary_metrics_final.txt" \
+                         "AlignmentSummaryMetrics final" && \
+            ckpt_mark "$SAMPLE" "22a_aln_summary_final" || \
+            warn "[${SAMPLE}] AlignmentSummaryMetrics final: output missing (non-fatal)"
+        fi
+        if [[ "$step22b_ok" == true && "$need22b" == true ]]; then
+            [[ -f "${QC}/${SAMPLE}.insert_size_metrics_final.txt" ]] \
+                && ckpt_mark "$SAMPLE" "22b_insert_size_final" \
+                || warn "[${SAMPLE}] InsertSizeMetrics final: output missing (non-fatal)"
+        fi
+        if [[ "$step22c_ok" == true && "$need22c" == true ]]; then
+            check_output "${QC}/${SAMPLE}.samtools_stats_final.txt" \
+                         "samtools stats final" && \
+            ckpt_mark "$SAMPLE" "22c_samtools_stats_final" || \
+            warn "[${SAMPLE}] samtools stats final: output missing (non-fatal)"
+        fi
     else
         log "[${SAMPLE}] Steps ${post_label} -- already done"
     fi
@@ -2155,9 +2358,69 @@ process_sample() {
 }
 
 # ==============================================================================
+# MULTIQC CONFIG GENERATOR
+# Writes {output-dir}/qc/multiqc_config.yaml before MultiQC runs.
+# Sets title/author, cleans stage suffixes from sample names, configures
+# module-specific settings. MultiQC auto-discovers this file when it lives
+# in the search directory.
+# ==============================================================================
+generate_multiqc_config() {
+    local cfg="${OUTPUT_DIR}/qc/multiqc_config.yaml"
+    log "Generating MultiQC config: ${cfg}"
+    cat > "$cfg" <<MQCEOF
+title: "Twist UMI Pipeline QC Report"
+subtitle: "Pipeline v${SCRIPT_VERSION} | Author: ${SCRIPT_AUTHOR}"
+report_comment: >
+  Run command: ${_PIPELINE_CMD}
+  Started: ${SCRIPT_START}
+  Output dir: ${OUTPUT_DIR}
+  Mode: ${PIPELINE_MODE} | BQSR: ${DO_BQSR} | Error rate: ${DO_ERROR_RATE}
+
+# Strip stage suffixes so all metrics for one sample group under the same ID
+extra_fn_clean_exts:
+  - "_pre"
+  - "_post"
+  - "_aligned"
+  - "_final"
+  - ".hs_metrics"
+  - ".alignment_summary_metrics"
+  - ".insert_size_metrics"
+  - ".samtools_stats"
+  - ".flagstat"
+  - ".idxstats"
+  - ".cutadapt"
+  - ".markdup_metrics"
+  - ".per_target_coverage"
+
+# Picard: show all columns, no coverage cap truncation warning
+picard_config:
+  general_stats_cols:
+    - MEAN_COVERAGE
+    - PCT_TARGET_BASES_20X
+    - PCT_TARGET_BASES_50X
+    - PCT_TARGET_BASES_100X
+    - FOLD_ENRICHMENT
+    - PCT_USABLE_BASES_ON_TARGET
+
+# samtools: show both aligned and final stats
+samtools_config:
+  general_stats:
+    - percentage_aligned
+
+# FastQC: show all
+fastqc_config:
+  status_checks: true
+
+MQCEOF
+    log "[OK] MultiQC config written"
+}
+
+# ==============================================================================
 # MAIN
 # ==============================================================================
 main() {
+    # Capture full invocation command before parse_args consumes $@
+    _PIPELINE_CMD="$(basename "$0") $*"
     parse_args "$@"
 
     mkdir -p "${OUTPUT_DIR}" "${OUTPUT_DIR}/logs" "${OUTPUT_DIR}/tmp" "${OUTPUT_DIR}/qc"
@@ -2204,6 +2467,8 @@ main() {
     log "  Cleanup tmp (end)      : ${DO_CLEANUP}"
     log "  Cleanup intermediate   : ${DO_INTERMEDIATE_CLEANUP}"
     log "  Force re-run           : ${FORCE}"
+    log "  Author                 : ${SCRIPT_AUTHOR}"
+    log "  Command                : ${_PIPELINE_CMD}"
     log "  Module BWA             : ${MOD_BWA}"
     log "  Module SAMtools        : ${MOD_SAMTOOLS}"
     log "  Module FastQC          : ${MOD_FASTQC}"
@@ -2287,12 +2552,14 @@ main() {
     done
 
     # -- MultiQC ---------------------------------------------------------------
+    generate_multiqc_config
     step "MultiQC -- aggregating QC reports"
     _LAST_TOOLSET=""
     activate_tools multiqc
     if multiqc \
             --outdir "${OUTPUT_DIR}/qc" \
             --filename "multiqc_report" \
+            --config "${OUTPUT_DIR}/qc/multiqc_config.yaml" \
             --force \
             "${OUTPUT_DIR}/qc" \
             >> "${LOGFILE}" 2>&1; then
