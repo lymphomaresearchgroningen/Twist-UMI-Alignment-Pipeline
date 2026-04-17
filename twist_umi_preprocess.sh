@@ -1,10 +1,52 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_preprocess.sh                                              v2.0.11
+# twist_umi_preprocess.sh                                              v2.0.12
 #
 # FASTQ (demultiplexed, PE150) -> consensus OR UMI-aware-deduplicated BAM
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
 # AUTHOR:   Nick Veltmaat
+#
+# CHANGES IN v2.0.12:
+#
+#   FIX — Bare (suffix-less) sample names in MultiQC Picard and Cutadapt sections
+#
+#   Root cause (picard — all tools: HsMetrics, AlignmentSummaryMetrics,
+#               InsertSizeMetrics, MarkDuplicates):
+#     MultiQC picard modules extract sample names from the SAMPLE column
+#     INSIDE the metrics file. This column is populated from the BAM read
+#     group SM tag, which is set to the bare {SAMPLE} ID for every BAM.
+#     Filename-based naming was therefore never used, regardless of how files
+#     were named.
+#     Previous fix attempt: "use_filename_as_sample_name: true" was placed
+#     INSIDE "picard_config:" in the YAML. This is a TOP-LEVEL MultiQC global
+#     option; inside a module-config block it is an unknown key and is silently
+#     ignored. The option never took effect.
+#
+#   Root cause (cutadapt):
+#     MultiQC's cutadapt module reads the input filename from INSIDE the JSON
+#     (the path that was fed to cutadapt, e.g. {SAMPLE}_R1.fastq.gz).
+#     After clean_s_name strips _R1, .fastq, .gz etc., the result is bare
+#     {SAMPLE}. The JSON's own filename on disk was never consulted.
+#     Same fix applies.
+#
+#   Fix:
+#     "use_filename_as_sample_name: true" moved to the TOP LEVEL of
+#     multiqc_config.yaml (before any module-specific sections).
+#     When set at top level, MultiQC uses the physical file path for sample
+#     name extraction for ALL modules, including picard and cutadapt.
+#     With our naming convention {SAMPLE}_{stage}.{type}.{ext} and
+#     extra_fn_clean_exts stripping the .{type} suffix, every sample name
+#     in MultiQC becomes {SAMPLE}_{stage} — never bare.
+#
+#   Expected MultiQC sample names after this fix:
+#     Picard HsMetrics:           {SAMPLE}_pre  /  {SAMPLE}_post
+#     Picard AlignmentSummary:    {SAMPLE}_pre  /  {SAMPLE}_final
+#     Picard InsertSize:          {SAMPLE}_pre  /  {SAMPLE}_final
+#     Picard MarkDuplicates:      {SAMPLE}_dedup
+#     Cutadapt:                   {SAMPLE}_trim
+#     samtools stats:             {SAMPLE}_aligned  /  {SAMPLE}_final
+#     samtools flagstat/idxstats: {SAMPLE}_final
+#     FastQC:                     uses filename natively (already correct)
 #
 # CHANGES IN v2.0.11:
 #
@@ -324,7 +366,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.11"
+readonly SCRIPT_VERSION="2.0.12"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
@@ -2544,6 +2586,15 @@ title: "Twist UMI Pipeline v${SCRIPT_VERSION} - QC Report"
 subtitle: "Author: ${SCRIPT_AUTHOR}"
 report_comment: "Run: ${_PIPELINE_CMD} | ${_run_info}"
 
+# TOP-LEVEL: force ALL modules (picard, cutadapt, etc.) to derive sample
+# names from the physical filename rather than from file content.
+# Picard modules normally read the SAMPLE column (= SM read group tag =
+# bare {SAMPLE}). Cutadapt reads the input filepath from inside the JSON.
+# With use_filename_as_sample_name: true, both use the QC file on disk.
+# Our files are named {SAMPLE}_{stage}.{type}.{ext}; after
+# extra_fn_clean_exts strips .{type}, the result is always {SAMPLE}_{stage}.
+use_filename_as_sample_name: true
+
 extra_fn_clean_exts:
   - ".hs_metrics"
   - ".per_target_coverage"
@@ -2560,11 +2611,6 @@ extra_fn_clean_exts:
   - ".bqsr_recal"
 
 picard_config:
-  # Use filename for sample naming; prevents MultiQC from using the
-  # internal SAMPLE field (BAM read group SM = bare {SAMPLE}) or the
-  # INPUT= header comment ({SAMPLE}_recalibrated). This makes all picard
-  # sections show {SAMPLE}_{stage} names matching the output filenames.
-  use_filename_as_sample_name: true
   general_stats_cols:
     - MEAN_COVERAGE
     - PCT_TARGET_BASES_20X
