@@ -1,10 +1,49 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_preprocess.sh                                              v2.0.9
+# twist_umi_preprocess.sh                                              v2.0.10
 #
 # FASTQ (demultiplexed, PE150) -> consensus OR UMI-aware-deduplicated BAM
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
 # AUTHOR:   Nick Veltmaat
+#
+# CHANGES IN v2.0.10:
+#
+#   FIX — MultiQC sample names: all QC files renamed to {SAMPLE}_{stage}.{type}.txt
+#     Root cause: MultiQC extra_fn_clean_exts removes strings from the END of
+#     filenames. Files named {SAMPLE}.{type}_{stage}.txt (e.g. hs_metrics_pre.txt)
+#     have the stage AFTER the type, so the type was NOT at the end and was NOT
+#     stripped, leaving MultiQC unable to parse clean sample names.
+#     Fix: all QC output files renamed to {SAMPLE}_{stage}.{type}.{ext}
+#     so the type descriptor is always at the end (before the extension).
+#     Example: hs_metrics_pre.txt -> _pre.hs_metrics.txt
+#     After stripping ".hs_metrics" MultiQC shows "105689-001-001_1_pre". ?
+#     Additional bare-name sources (flagstat, idxstats, markdup, family_size)
+#     also get stage suffixes (_final, _dedup, _grouped).
+#
+#   FIX — HTML flowchart: "Author = Nick Veltmaat" label
+#     Changed from bare name to labelled "Author = Nick Veltmaat".
+#
+#   NEW — HTML flowchart: full configuration table with ALL parameters
+#     Expanded from 10 rows to all parsed options: input/output dirs, modes,
+#     threads, memory, BQSR/error-rate/UMI settings, VCF files, all modules,
+#     SLURM allocation info, min-reads, bwa-K, cleanup flags, force, etc.
+#
+#   NEW — SLURM log symlinks named with output folder
+#     After parse_args, if SLURM_JOB_ID is set, the script creates named
+#     symlinks: {jobname}_{outputdirname}_{jobid}.out/.err pointing to the
+#     actual SLURM log files. Makes it immediately clear which run each log
+#     belongs to without opening the file.
+#
+#   FIX — picard MarkDuplicates READ_NAME_REGEX warning for header-UMI samples
+#     When fastp appends UMI to the read name (e.g. "...:14237:CTTGG+CACTG"),
+#     picard's default regex expects the last colon-delimited field to be
+#     numeric (the y-coordinate), causing a WARNING for every read.
+#     The warning is non-fatal but floods logs and indicates optical duplicate
+#     detection is silently disabled anyway.
+#     Fix: effective UMI mode is now stored in _SAMPLE_UMI_MODE (sample-scoped
+#     variable set in step 06, read in step 13D). For header mode, MarkDuplicates
+#     is called with READ_NAME_REGEX=null to explicitly disable optical duplicate
+#     detection cleanly, suppressing the warning.
 #
 # CHANGES IN v2.0.9:
 #
@@ -236,7 +275,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.9"
+readonly SCRIPT_VERSION="2.0.10"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
@@ -937,15 +976,15 @@ generate_flowchart() {
     S10[\"10 GATK BQSR [OPT]<br/>GATK ${gat_v}<br/>recalibrated.bam\"]:::opt"
 
     mmd+="
-    S11[\"11 CollectHsMetrics pre [BG]<br/>picard ${pic_v}<br/>{S}.hs_metrics_pre.txt\"]:::bg
+    S11[\"11 CollectHsMetrics pre [BG]<br/>picard ${pic_v}<br/>{S}_pre.hs_metrics.txt\"]:::bg
     S12[\"12 AlignmentSummary + InsertSize [BG]<br/>picard ${pic_v}<br/>{S}.alignment_summary_metrics.txt\"]:::bg"
 
     [[ "$DO_ERROR_RATE" == true ]] && mmd+="
-    S12b[\"12b ErrorRateByReadPosition pre [BG]<br/>fgbio ${fgb_v}<br/>{S}.pre.error_rate_by_read_position.txt\"]:::bg"
+    S12b[\"12b ErrorRateByReadPosition pre [BG]<br/>fgbio ${fgb_v}<br/>{S}_pre.error_rate_by_read_position.txt\"]:::bg"
 
     if [[ "$PIPELINE_MODE" == "consensus" ]]; then
         mmd+="
-    S13[\"13 GroupReadsByUmi [FG]<br/>fgbio ${fgb_v}<br/>grouped.bam<br/>{S}.family_size_histogram.txt\"]:::fg
+    S13[\"13 GroupReadsByUmi [FG]<br/>fgbio ${fgb_v}<br/>grouped.bam<br/>{S}_grouped.family_size_histogram.txt\"]:::fg
     S14[\"14 CallDuplexConsensusReads [FG]<br/>fgbio ${fgb_v}<br/>consensus_unaligned.bam\"]:::fg
     S15[\"15 SamToFastq consensus [FG]<br/>picard ${pic_v}<br/>consensus_R1/R2.fastq.gz\"]:::fg
     S16[\"16 bwa mem consensus [FG]<br/>bwa ${bwa_v} + samtools ${sam_v}<br/>consensus_aligned.bam\"]:::fg
@@ -957,11 +996,11 @@ generate_flowchart() {
     fi
 
     mmd+="
-    S19[\"19 CollectHsMetrics post [BG]<br/>picard ${pic_v}<br/>{S}.hs_metrics_post.txt\"]:::bg
-    S20[\"20 flagstat + idxstats [BG]<br/>samtools ${sam_v}<br/>{S}.flagstat.txt / idxstats.txt\"]:::bg"
+    S19[\"19 CollectHsMetrics post [BG]<br/>picard ${pic_v}<br/>{S}_post.hs_metrics.txt\"]:::bg
+    S20[\"20 flagstat + idxstats [BG]<br/>samtools ${sam_v}<br/>{S}_final.flagstat.txt / idxstats.txt\"]:::bg"
 
     [[ "$DO_ERROR_RATE" == true ]] && mmd+="
-    S21[\"21 ErrorRateByReadPosition post [BG]<br/>fgbio ${fgb_v}<br/>{S}.post.error_rate_by_read_position.txt\"]:::bg"
+    S21[\"21 ErrorRateByReadPosition post [BG]<br/>fgbio ${fgb_v}<br/>{S}_post.error_rate_by_read_position.txt\"]:::bg"
 
     mmd+="
     OUT([\"FINAL BAM + MultiQC report\"]):::io
@@ -1043,24 +1082,24 @@ generate_flowchart() {
     step_rows+="<tr><td>09</td><td>picard ${pic_v} MergeBamAlignment</td><td>shared</td><td><code>merged.bam</code></td><td class='fg-cell'>fg</td></tr>"
     [[ "$DO_BQSR" == true ]] && \
         step_rows+="<tr><td>10</td><td>GATK ${gat_v} BQSR</td><td>shared (opt)</td><td><code>recalibrated.bam</code></td><td class='opt-cell'>opt fg</td></tr>"
-    step_rows+="<tr><td>11</td><td>picard ${pic_v} CollectHsMetrics</td><td>shared</td><td><code>*.hs_metrics_pre.txt</code></td><td class='bg-cell'>bg</td></tr>"
+    step_rows+="<tr><td>11</td><td>picard ${pic_v} CollectHsMetrics</td><td>shared</td><td><code>*_pre.hs_metrics.txt</code></td><td class='bg-cell'>bg</td></tr>"
     step_rows+="<tr><td>12</td><td>picard ${pic_v} AlignmentSummary+InsertSize</td><td>shared</td><td><code>*.alignment_summary_metrics.txt</code></td><td class='bg-cell'>bg</td></tr>"
     [[ "$DO_ERROR_RATE" == true ]] && \
-        step_rows+="<tr><td>12b</td><td>fgbio ${fgb_v} ErrorRateByReadPosition</td><td>shared (opt)</td><td><code>*.pre.error_rate_by_read_position.txt</code></td><td class='bg-cell'>bg</td></tr>"
+        step_rows+="<tr><td>12b</td><td>fgbio ${fgb_v} ErrorRateByReadPosition</td><td>shared (opt)</td><td><code>*_pre.error_rate_by_read_position.txt</code></td><td class='bg-cell'>bg</td></tr>"
     if [[ "$PIPELINE_MODE" == "consensus" ]]; then
-        step_rows+="<tr><td>13</td><td>fgbio ${fgb_v} GroupReadsByUmi</td><td>consensus</td><td><code>grouped.bam</code>, <code>*.family_size_histogram.txt</code></td><td class='fg-cell'>fg</td></tr>"
+        step_rows+="<tr><td>13</td><td>fgbio ${fgb_v} GroupReadsByUmi</td><td>consensus</td><td><code>grouped.bam</code>, <code>*_grouped.family_size_histogram.txt</code></td><td class='fg-cell'>fg</td></tr>"
         step_rows+="<tr><td>14</td><td>fgbio ${fgb_v} CallDuplexConsensusReads</td><td>consensus</td><td><code>consensus_unaligned.bam</code></td><td class='fg-cell'>fg</td></tr>"
         step_rows+="<tr><td>15</td><td>picard ${pic_v} SamToFastq</td><td>consensus</td><td><code>consensus_R1/R2.fastq.gz</code></td><td class='fg-cell'>fg</td></tr>"
         step_rows+="<tr><td>16</td><td>bwa ${bwa_v} + samtools ${sam_v}</td><td>consensus</td><td><code>consensus_aligned.bam</code></td><td class='fg-cell'>fg</td></tr>"
         step_rows+="<tr><td>17</td><td>picard ${pic_v} MergeBamAlignment</td><td>consensus</td><td><code>consensus_merged.bam</code></td><td class='fg-cell'>fg</td></tr>"
         step_rows+="<tr><td>18</td><td>picard ${pic_v} AddOrReplaceReadGroups</td><td>consensus</td><td><code>{SAMPLE}.consensus.bam</code> FINAL</td><td class='fg-cell'>fg</td></tr>"
     else
-        step_rows+="<tr><td>13D</td><td>picard ${pic_v} MarkDuplicates<br/>(BARCODE_TAG=RX, DUPLEX_UMI=true,<br/>REMOVE_DUPLICATES=true)</td><td>dedup</td><td><code>{SAMPLE}.dedup.bam</code> FINAL<br/><code>*.markdup_metrics.txt</code></td><td class='fg-cell'>fg</td></tr>"
+        step_rows+="<tr><td>13D</td><td>picard ${pic_v} MarkDuplicates<br/>(BARCODE_TAG=RX, DUPLEX_UMI=true,<br/>REMOVE_DUPLICATES=true)</td><td>dedup</td><td><code>{SAMPLE}.dedup.bam</code> FINAL<br/><code>*_dedup.markdup_metrics.txt</code></td><td class='fg-cell'>fg</td></tr>"
     fi
-    step_rows+="<tr><td>19</td><td>picard ${pic_v} CollectHsMetrics</td><td>shared</td><td><code>*.hs_metrics_post.txt</code></td><td class='bg-cell'>bg</td></tr>"
-    step_rows+="<tr><td>20</td><td>samtools ${sam_v} flagstat/idxstats</td><td>shared</td><td><code>*.flagstat.txt</code>, <code>*.idxstats.txt</code></td><td class='bg-cell'>bg</td></tr>"
+    step_rows+="<tr><td>19</td><td>picard ${pic_v} CollectHsMetrics</td><td>shared</td><td><code>*_post.hs_metrics.txt</code></td><td class='bg-cell'>bg</td></tr>"
+    step_rows+="<tr><td>20</td><td>samtools ${sam_v} flagstat/idxstats</td><td>shared</td><td><code>*_final.flagstat.txt</code>, <code>*_final.idxstats.txt</code></td><td class='bg-cell'>bg</td></tr>"
     [[ "$DO_ERROR_RATE" == true ]] && \
-        step_rows+="<tr><td>21</td><td>fgbio ${fgb_v} ErrorRateByReadPosition</td><td>shared (opt)</td><td><code>*.post.error_rate_by_read_position.txt</code></td><td class='bg-cell'>bg</td></tr>"
+        step_rows+="<tr><td>21</td><td>fgbio ${fgb_v} ErrorRateByReadPosition</td><td>shared (opt)</td><td><code>*_post.error_rate_by_read_position.txt</code></td><td class='bg-cell'>bg</td></tr>"
 
     # Write .md
     {
@@ -1108,24 +1147,24 @@ MDHEADER
         echo "| 09 MergeBamAlignment | picard ${pic_v} | shared | \`merged.bam\` | fg |"
         [[ "$DO_BQSR" == true ]] && \
             echo "| **10 GATK BQSR** | GATK ${gat_v} | shared (opt) | \`recalibrated.bam\` | fg |"
-        echo "| 11 CollectHsMetrics pre | picard ${pic_v} | shared | \`*.hs_metrics_pre.txt\` | bg |"
+        echo "| 11 CollectHsMetrics pre | picard ${pic_v} | shared | \`*_pre.hs_metrics.txt\` | bg |"
         echo "| 12 AlignmentSummary+InsertSize | picard ${pic_v} | shared | \`*.alignment_summary_metrics.txt\`, \`*.insert_size_metrics.txt\` | bg |"
         [[ "$DO_ERROR_RATE" == true ]] && \
-            echo "| **12b ErrorRateByReadPosition pre** | fgbio ${fgb_v} | shared (opt) | \`*.pre.error_rate_by_read_position.txt\` | bg |"
+            echo "| **12b ErrorRateByReadPosition pre** | fgbio ${fgb_v} | shared (opt) | \`*_pre.error_rate_by_read_position.txt\` | bg |"
         if [[ "$PIPELINE_MODE" == "consensus" ]]; then
-            echo "| 13 GroupReadsByUmi | fgbio ${fgb_v} | consensus | \`grouped.bam\`, \`*.family_size_histogram.txt\` | fg |"
+            echo "| 13 GroupReadsByUmi | fgbio ${fgb_v} | consensus | \`grouped.bam\`, \`*_grouped.family_size_histogram.txt\` | fg |"
             echo "| 14 CallDuplexConsensusReads | fgbio ${fgb_v} | consensus | \`consensus_unaligned.bam\` | fg |"
             echo "| 15 SamToFastq (consensus) | picard ${pic_v} | consensus | \`consensus_R1/R2.fastq.gz\` | fg |"
             echo "| 16 bwa mem (consensus) | bwa ${bwa_v}, samtools ${sam_v} | consensus | \`consensus_aligned.bam\` | fg |"
             echo "| 17 MergeBamAlignment (consensus) | picard ${pic_v} | consensus | \`consensus_merged.bam\` | fg |"
             echo "| 18 AddOrReplaceReadGroups | picard ${pic_v} | consensus | \`{SAMPLE}.consensus.bam\` FINAL | fg |"
         else
-            echo "| **13D MarkDuplicates UMI** | picard ${pic_v} | dedup | \`{SAMPLE}.dedup.bam\` FINAL, \`*.markdup_metrics.txt\` | fg |"
+            echo "| **13D MarkDuplicates UMI** | picard ${pic_v} | dedup | \`{SAMPLE}.dedup.bam\` FINAL, \`*_dedup.markdup_metrics.txt\` | fg |"
         fi
-        echo "| 19 CollectHsMetrics post | picard ${pic_v} | shared | \`*.hs_metrics_post.txt\` | bg |"
-        echo "| 20 flagstat + idxstats | samtools ${sam_v} | shared | \`*.flagstat.txt\`, \`*.idxstats.txt\` | bg |"
+        echo "| 19 CollectHsMetrics post | picard ${pic_v} | shared | \`*_post.hs_metrics.txt\` | bg |"
+        echo "| 20 flagstat + idxstats | samtools ${sam_v} | shared | \`*_final.flagstat.txt\`, \`*_final.idxstats.txt\` | bg |"
         [[ "$DO_ERROR_RATE" == true ]] && \
-            echo "| **21 ErrorRateByReadPosition post** | fgbio ${fgb_v} | shared (opt) | \`*.post.error_rate_by_read_position.txt\` | bg |"
+            echo "| **21 ErrorRateByReadPosition post** | fgbio ${fgb_v} | shared (opt) | \`*_post.error_rate_by_read_position.txt\` | bg |"
 
         echo ""
         echo "## MultiQC sections"
@@ -1139,11 +1178,11 @@ MDHEADER
         echo "| Picard AlignmentSummaryMetrics | \`*.alignment_summary_metrics.txt\` |"
         echo "| Picard InsertSizeMetrics | \`*.insert_size_metrics.txt\` |"
         [[ "$PIPELINE_MODE" == "consensus" ]] && \
-            echo "| fgbio GroupByUmi family size | \`*.family_size_histogram.txt\` |"
+            echo "| fgbio GroupByUmi family size | \`*_grouped.family_size_histogram.txt\` |"
         [[ "$PIPELINE_MODE" == "dedup" ]] && \
-            echo "| Picard MarkDuplicates | \`*.markdup_metrics.txt\` |"
-        echo "| samtools flagstat | \`*.flagstat.txt\` |"
-        echo "| samtools idxstats | \`*.idxstats.txt\` |"
+            echo "| Picard MarkDuplicates | \`*_dedup.markdup_metrics.txt\` |"
+        echo "| samtools flagstat | \`*_final.flagstat.txt\` |"
+        echo "| samtools idxstats | \`*_final.idxstats.txt\` |"
         [[ "$DO_BQSR" == true ]] && \
             echo "| GATK BQSR | \`*_bqsr_recal.table\` |"
         [[ "$DO_ERROR_RATE" == true ]] && \
@@ -1189,7 +1228,7 @@ MDHEADER
 <body>
 <h1>Pipeline Flowchart &mdash; v${SCRIPT_VERSION}</h1>
 <p class="subtitle">
-  <strong>${SCRIPT_AUTHOR}</strong> &nbsp;|&nbsp;
+  <strong>Author = ${SCRIPT_AUTHOR}</strong> &nbsp;|&nbsp;
   Generated: $(date '+%Y-%m-%dT%H:%M:%S') &nbsp;|&nbsp;
   Mode: <strong>${mode_label}</strong> &nbsp;|&nbsp;
   Parallel samples: ${PARALLEL_SAMPLES} &nbsp;|&nbsp;
@@ -1204,16 +1243,53 @@ MDHEADER
   <h2>Configuration</h2>
   <table>
     <tr><th>Parameter</th><th>Value</th></tr>
-    <tr><td>Mode</td><td>${mode_label}</td></tr>
-    <tr><td>BQSR</td><td>${DO_BQSR}</td></tr>
-    <tr><td>Error rate analysis</td><td>${DO_ERROR_RATE}</td></tr>
-    <tr><td>Background QC</td><td>${DO_BG_QC}</td></tr>
-    <tr><td>Parallel samples</td><td>${PARALLEL_SAMPLES}</td></tr>
-    <tr><td>Threads (total)</td><td>${THREADS}</td></tr>
-    <tr><td>Java heap</td><td>${JAVA_MEM}</td></tr>
-    <tr><td>Reference</td><td>${REFERENCE}</td></tr>
+    <tr><td><strong>Script version</strong></td><td>${SCRIPT_VERSION}</td></tr>
+    <tr><td><strong>Author</strong></td><td>${SCRIPT_AUTHOR}</td></tr>
+    <tr><td><strong>Started</strong></td><td>${SCRIPT_START}</td></tr>
+    <tr><td colspan="2" style="background:#f0f0f0;font-weight:bold;padding:4px 10px">Paths</td></tr>
+    <tr><td>Input directory</td><td>${INPUT_DIR}</td></tr>
+    <tr><td>Output directory</td><td>${OUTPUT_DIR}</td></tr>
+    <tr><td>Sample sheet</td><td>${SAMPLE_SHEET}</td></tr>
+    <tr><td>Reference FASTA</td><td>${REFERENCE}</td></tr>
     <tr><td>Target BED</td><td>${TARGET_BED}</td></tr>
     <tr><td>Bait BED</td><td>${BAIT_BED}</td></tr>
+    <tr><td colspan="2" style="background:#f0f0f0;font-weight:bold;padding:4px 10px">Processing mode</td></tr>
+    <tr><td>Pipeline mode</td><td>${mode_label}</td></tr>
+    <tr><td>UMI mode</td><td>${UMI_MODE}</td></tr>
+    <tr><td>Read structure (inline)</td><td>${READ_STRUCTURE}</td></tr>
+    <tr><td colspan="2" style="background:#f0f0f0;font-weight:bold;padding:4px 10px">Resources</td></tr>
+    <tr><td>Parallel samples</td><td>${PARALLEL_SAMPLES}</td></tr>
+    <tr><td>Threads (total)</td><td>${THREADS}</td></tr>
+    <tr><td>Threads per sample</td><td>$(( THREADS / PARALLEL_SAMPLES < 1 ? 1 : THREADS / PARALLEL_SAMPLES ))</td></tr>
+    <tr><td>Java heap</td><td>${JAVA_MEM}</td></tr>
+    <tr><td>SLURM job ID</td><td>${SLURM_JOB_ID:-N/A}</td></tr>
+    <tr><td>SLURM memory</td><td>${SLURM_MEM_PER_NODE:-N/A} MB</td></tr>
+    <tr><td>SLURM CPUs</td><td>${SLURM_CPUS_PER_TASK:-N/A}</td></tr>
+    <tr><td colspan="2" style="background:#f0f0f0;font-weight:bold;padding:4px 10px">Optional analyses</td></tr>
+    <tr><td>BQSR</td><td>${DO_BQSR}$(  [[ "${DO_BQSR}" == true ]] && printf " (%d VCF(s))" "${#KNOWN_SITES_LIST[@]}" )</td></tr>
+    <tr><td>Error rate analysis</td><td>${DO_ERROR_RATE}$(  [[ "${DO_ERROR_RATE}" == true ]] && printf " (%d SNP VCF(s))" "${#SNP_VCF_LIST[@]}" )</td></tr>
+    <tr><td colspan="2" style="background:#f0f0f0;font-weight:bold;padding:4px 10px">Pipeline parameters</td></tr>
+    <tr><td>Min reads (consensus)</td><td>${MIN_READS}</td></tr>
+    <tr><td>bwa -K chunk</td><td>${BWA_CHUNK}</td></tr>
+    <tr><td>GROUP_MIN_MAPQ</td><td>${GROUP_MIN_MAPQ}</td></tr>
+    <tr><td>GROUP_EDITS</td><td>${GROUP_EDITS}</td></tr>
+    <tr><td>CUTADAPT_QUALITY</td><td>${CUTADAPT_QUALITY}</td></tr>
+    <tr><td>CUTADAPT_MIN_LENGTH</td><td>${CUTADAPT_MIN_LENGTH}</td></tr>
+    <tr><td colspan="2" style="background:#f0f0f0;font-weight:bold;padding:4px 10px">Flags</td></tr>
+    <tr><td>Background QC</td><td>${DO_BG_QC}</td></tr>
+    <tr><td>Cleanup tmp (end)</td><td>${DO_CLEANUP}</td></tr>
+    <tr><td>Cleanup intermediate</td><td>${DO_INTERMEDIATE_CLEANUP}</td></tr>
+    <tr><td>Force re-run</td><td>${FORCE}</td></tr>
+    <tr><td colspan="2" style="background:#f0f0f0;font-weight:bold;padding:4px 10px">Module versions</td></tr>
+    <tr><td>BWA</td><td>${MOD_BWA}</td></tr>
+    <tr><td>SAMtools</td><td>${MOD_SAMTOOLS}</td></tr>
+    <tr><td>FastQC</td><td>${MOD_FASTQC}</td></tr>
+    <tr><td>cutadapt</td><td>${MOD_CUTADAPT}</td></tr>
+    <tr><td>picard</td><td>${MOD_PICARD}</td></tr>
+    <tr><td>fgbio</td><td>${MOD_FGBIO}</td></tr>
+    <tr><td>GATK</td><td>${MOD_GATK}</td></tr>
+    <tr><td>MultiQC</td><td>${MOD_MULTIQC}</td></tr>
+    <tr><td>R</td><td>${MOD_R:-not configured}</td></tr>
   </table>
 </div>
 
@@ -1299,6 +1375,9 @@ process_sample() {
     else
         FINAL_BAM="${OUTPUT_DIR}/${SAMPLE}.dedup.bam"
     fi
+
+    # UMI mode resolved at step 06 and stored here so step 13D can use it
+    local _SAMPLE_UMI_MODE="header"   # conservative default before step 06 runs
 
     step "SAMPLE: ${SAMPLE}  [mode=${PIPELINE_MODE}  bwa=${EFF_THREADS}T  sort=${EFF_SORT}T  consensus=${EFF_CONSENSUS}T]"
 
@@ -1490,6 +1569,7 @@ process_sample() {
             _eff_umi_mode="$_DETECTED_UMI_MODE"
         fi
         log "[${SAMPLE}] Step 06 effective UMI mode: ${_eff_umi_mode}"
+        _SAMPLE_UMI_MODE="$_eff_umi_mode"   # persist for step 13D MarkDuplicates
 
         activate_tools fgbio
 
@@ -1613,7 +1693,7 @@ process_sample() {
         ckpt_clear "$SAMPLE" "08b_samtools_stats"
         local bg08b_log="${TMP}/bg_08b_stats.log"
         local _bam_for_stats="${ALIGNED_BAM}"
-        local _stats_out="${QC}/${SAMPLE}.samtools_stats_aligned.txt"
+        local _stats_out="${QC}/${SAMPLE}_aligned.samtools_stats.txt"
         local _mod_sam_local="$MOD_SAMTOOLS"
         local _base_mod_local="$BASE_MODULES"
         log "  -> samtools stats [background]"
@@ -1653,7 +1733,7 @@ process_sample() {
     # Wait for samtools stats (step 08b)
     if [[ "$need08b" == true ]]; then
         if bg_wait_all --nonfatal; then
-            check_output "${QC}/${SAMPLE}.samtools_stats_aligned.txt" "samtools stats"
+            check_output "${QC}/${SAMPLE}_aligned.samtools_stats.txt" "samtools stats"
             ckpt_mark "$SAMPLE" "08b_samtools_stats"
         else
             warn "[${SAMPLE}] samtools stats aligned (step 08b) failed -- will retry on re-run"
@@ -1758,11 +1838,11 @@ process_sample() {
 
             if [[ "$need11" == true ]]; then
                 java -Xmx"${JAVA_MEM}" -jar "${EBR_PICARD}/picard.jar" CollectHsMetrics \
-                    I="${PRE_CONS_BAM}" O="${QC}/${SAMPLE}.hs_metrics_pre.txt" \
+                    I="${PRE_CONS_BAM}" O="${QC}/${SAMPLE}_pre.hs_metrics.txt" \
                     R="${REFERENCE}" \
                     BAIT_INTERVALS="${BAIT_INTERVAL_LIST}" \
                     TARGET_INTERVALS="${TARGET_INTERVAL_LIST}" \
-                    PER_TARGET_COVERAGE="${QC}/${SAMPLE}.per_target_coverage_pre.txt" \
+                    PER_TARGET_COVERAGE="${QC}/${SAMPLE}_pre.per_target_coverage.txt" \
                     VALIDATION_STRINGENCY=SILENT TMP_DIR="${TMP}" VERBOSITY=WARNING \
                     COVERAGE_CAP=100000
             fi
@@ -1771,15 +1851,15 @@ process_sample() {
                 java -Xmx"${JAVA_MEM}" -jar "${EBR_PICARD}/picard.jar" \
                     CollectAlignmentSummaryMetrics \
                     I="${PRE_CONS_BAM}" \
-                    O="${QC}/${SAMPLE}.alignment_summary_metrics_pre.txt" \
+                    O="${QC}/${SAMPLE}_pre.alignment_summary_metrics.txt" \
                     R="${REFERENCE}" VALIDATION_STRINGENCY=LENIENT \
                     TMP_DIR="${TMP}" VERBOSITY=WARNING
                 load_r_module || true
                 java -Xmx"${JAVA_MEM}" -jar "${EBR_PICARD}/picard.jar" \
                     CollectInsertSizeMetrics \
                     I="${PRE_CONS_BAM}" \
-                    O="${QC}/${SAMPLE}.insert_size_metrics_pre.txt" \
-                    H="${QC}/${SAMPLE}.insert_size_histogram_pre.pdf" \
+                    O="${QC}/${SAMPLE}_pre.insert_size_metrics.txt" \
+                    H="${QC}/${SAMPLE}_pre.insert_size_histogram.pdf" \
                     TMP_DIR="${TMP}" VERBOSITY=WARNING 2>&1 || \
                     printf "[WARN] InsertSizeMetrics non-fatal failure\n"
             fi
@@ -1804,7 +1884,7 @@ process_sample() {
                 fgbio --tmp-dir="${TMP}" --log-level=Warning \
                     ErrorRateByReadPosition \
                     --input="${PRE_CONS_BAM}" \
-                    --output="${QC}/${SAMPLE}.pre" \
+                    --output="${QC}/${SAMPLE}_pre" \
                     --ref="${REFERENCE}" \
                     "${_errpre_args[@]}" \
                     --intervals="${TARGET_INTERVAL_LIST}"
@@ -1823,7 +1903,7 @@ process_sample() {
                     --strategy=paired --input="${PRE_CONS_BAM}" \
                     --output="${GROUPED_BAM}" --raw-tag=RX \
                     --min-map-q="${GROUP_MIN_MAPQ}" --edits="${GROUP_EDITS}" \
-                    --family-size-histogram="${QC}/${SAMPLE}.family_size_histogram.txt"
+                    --family-size-histogram="${QC}/${SAMPLE}_grouped.family_size_histogram.txt"
             check_output "$GROUPED_BAM" "grouped BAM"
         else
             # MarkDuplicates UMI-aware (duplex)
@@ -1833,19 +1913,25 @@ process_sample() {
             ckpt_clear "$SAMPLE" "13D_markdup"
             activate_tools picard
             log "  -> MarkDuplicates (BARCODE_TAG=RX, DUPLEX_UMI=true, REMOVE_DUPLICATES=true)"
+            # READ_NAME_REGEX=null: fastp-processed reads (header UMI mode) append
+            # the UMI to the read name, breaking picard's numeric tile:x:y regex.
+            # Setting null suppresses the WARNING flood and explicitly disables
+            # optical duplicate detection (UMI deduplication covers real dups).
+            local _md_rn_regex=""
+            [[ "$_SAMPLE_UMI_MODE" == "header" ]] && _md_rn_regex="READ_NAME_REGEX=null"
             run_tool "MarkDuplicates (UMI-aware)" \
                 picard_common MarkDuplicates \
                     I="${PRE_CONS_BAM}" O="${DEDUP_BAM_TMP}" \
-                    M="${QC}/${SAMPLE}.markdup_metrics.txt" \
+                    M="${QC}/${SAMPLE}_dedup.markdup_metrics.txt" \
                     BARCODE_TAG=RX DUPLEX_UMI=true \
-                    REMOVE_DUPLICATES=true CREATE_INDEX=true
+                    REMOVE_DUPLICATES=true CREATE_INDEX=true ${_md_rn_regex}
             check_output "$DEDUP_BAM_TMP" "UMI-deduplicated BAM"
         fi
 
         # Wait for background metrics group
         if bg_wait_all --nonfatal; then
             [[ "$need11" == true ]] && {
-                check_output "${QC}/${SAMPLE}.hs_metrics_pre.txt" "pre HsMetrics"
+                check_output "${QC}/${SAMPLE}_pre.hs_metrics.txt" "pre HsMetrics"
                 ckpt_mark "$SAMPLE" "11_hs_metrics_pre"
             }
             if [[ "$need12" == true ]]; then
@@ -1853,7 +1939,7 @@ process_sample() {
                 ckpt_mark "$SAMPLE" "12_insert_size"
             fi
             if [[ "$DO_ERROR_RATE" == true && "$need12b" == true ]]; then
-                local _errpre_out="${QC}/${SAMPLE}.pre.error_rate_by_read_position.txt"
+                local _errpre_out="${QC}/${SAMPLE}_pre.error_rate_by_read_position.txt"
                 if [[ -f "$_errpre_out" && -s "$_errpre_out" ]]; then
                     ckpt_mark "$SAMPLE" "12b_error_rate_pre"
                 else
@@ -1890,13 +1976,13 @@ process_sample() {
             activate_tools picard
             run_tool "CollectHsMetrics (pre)" \
                 picard_common CollectHsMetrics \
-                    I="${PRE_CONS_BAM}" O="${QC}/${SAMPLE}.hs_metrics_pre.txt" \
+                    I="${PRE_CONS_BAM}" O="${QC}/${SAMPLE}_pre.hs_metrics.txt" \
                     R="${REFERENCE}" \
                     BAIT_INTERVALS="${BAIT_INTERVAL_LIST}" \
                     TARGET_INTERVALS="${TARGET_INTERVAL_LIST}" \
-                    PER_TARGET_COVERAGE="${QC}/${SAMPLE}.per_target_coverage_pre.txt" \
+                    PER_TARGET_COVERAGE="${QC}/${SAMPLE}_pre.per_target_coverage.txt" \
                     VALIDATION_STRINGENCY=SILENT COVERAGE_CAP=100000
-            check_output "${QC}/${SAMPLE}.hs_metrics_pre.txt" "pre HsMetrics"
+            check_output "${QC}/${SAMPLE}_pre.hs_metrics.txt" "pre HsMetrics"
             ckpt_mark "$SAMPLE" "11_hs_metrics_pre"
         else log "[${SAMPLE}] Step 11 -- already done"; fi
 
@@ -1907,9 +1993,9 @@ process_sample() {
             run_tool "CollectAlignmentSummaryMetrics (pre)" \
                 picard_common CollectAlignmentSummaryMetrics \
                     I="${PRE_CONS_BAM}" \
-                    O="${QC}/${SAMPLE}.alignment_summary_metrics_pre.txt" \
+                    O="${QC}/${SAMPLE}_pre.alignment_summary_metrics.txt" \
                     R="${REFERENCE}" VALIDATION_STRINGENCY=LENIENT
-            check_output "${QC}/${SAMPLE}.alignment_summary_metrics_pre.txt" "AlignmentSummaryMetrics"
+            check_output "${QC}/${SAMPLE}_pre.alignment_summary_metrics.txt" "AlignmentSummaryMetrics"
             ckpt_mark "$SAMPLE" "12_aln_summary"
         else log "[${SAMPLE}] Step 12a (AlignmentSummary) -- already done"; fi
 
@@ -1922,8 +2008,8 @@ process_sample() {
             log "  -> CollectInsertSizeMetrics (R: ${r_available})"
             if picard_common CollectInsertSizeMetrics \
                     I="${PRE_CONS_BAM}" \
-                    O="${QC}/${SAMPLE}.insert_size_metrics_pre.txt" \
-                    H="${QC}/${SAMPLE}.insert_size_histogram_pre.pdf" \
+                    O="${QC}/${SAMPLE}_pre.insert_size_metrics.txt" \
+                    H="${QC}/${SAMPLE}_pre.insert_size_histogram.pdf" \
                     >> "${LOGFILE}" 2>&1; then
                 log "  [OK] CollectInsertSizeMetrics"
                 ckpt_mark "$SAMPLE" "12_insert_size"
@@ -1943,7 +2029,7 @@ process_sample() {
             if ! fgbio --tmp-dir="${TMP}" --log-level=Warning \
                     ErrorRateByReadPosition \
                     --input="${PRE_CONS_BAM}" \
-                    --output="${QC}/${SAMPLE}.pre" \
+                    --output="${QC}/${SAMPLE}_pre" \
                     --ref="${REFERENCE}" \
                     "${_errpre_seq[@]}" \
                     --intervals="${TARGET_INTERVAL_LIST}" \
@@ -1952,7 +2038,7 @@ process_sample() {
                 _errpre12b_ok=false
             fi
             if [[ "$_errpre12b_ok" == true ]]; then
-                local _ep12b_out="${QC}/${SAMPLE}.pre.error_rate_by_read_position.txt"
+                local _ep12b_out="${QC}/${SAMPLE}_pre.error_rate_by_read_position.txt"
                 if [[ -f "$_ep12b_out" && -s "$_ep12b_out" ]]; then
                     ckpt_mark "$SAMPLE" "12b_error_rate_pre"
                 else
@@ -1974,7 +2060,7 @@ process_sample() {
                         --strategy=paired --input="${PRE_CONS_BAM}" \
                         --output="${GROUPED_BAM}" --raw-tag=RX \
                         --min-map-q="${GROUP_MIN_MAPQ}" --edits="${GROUP_EDITS}" \
-                        --family-size-histogram="${QC}/${SAMPLE}.family_size_histogram.txt"
+                        --family-size-histogram="${QC}/${SAMPLE}_grouped.family_size_histogram.txt"
                 check_output "$GROUPED_BAM" "grouped BAM"
                 ckpt_mark "$SAMPLE" "13_group_umi"
             else log "[${SAMPLE}] Step 13 -- already done"; fi
@@ -1984,12 +2070,14 @@ process_sample() {
                 ckpt_clear "$SAMPLE" "13D_markdup"
                 activate_tools picard
                 log "  -> MarkDuplicates (BARCODE_TAG=RX, DUPLEX_UMI=true, REMOVE_DUPLICATES=true)"
+                local _md_rn_regex2=""
+                [[ "$_SAMPLE_UMI_MODE" == "header" ]] && _md_rn_regex2="READ_NAME_REGEX=null"
                 run_tool "MarkDuplicates (UMI-aware)" \
                     picard_common MarkDuplicates \
                         I="${PRE_CONS_BAM}" O="${DEDUP_BAM_TMP}" \
-                        M="${QC}/${SAMPLE}.markdup_metrics.txt" \
+                        M="${QC}/${SAMPLE}_dedup.markdup_metrics.txt" \
                         BARCODE_TAG=RX DUPLEX_UMI=true \
-                        REMOVE_DUPLICATES=true CREATE_INDEX=true
+                        REMOVE_DUPLICATES=true CREATE_INDEX=true ${_md_rn_regex2}
                 check_output "$DEDUP_BAM_TMP" "UMI-deduplicated BAM"
                 mv "${DEDUP_BAM_TMP}" "${FINAL_BAM}"
                 local _dedup_idx2="${TMP}/${SAMPLE}_markdup.bai"
@@ -2192,11 +2280,11 @@ process_sample() {
                 java -Xmx"${_jmem}" -jar "${_ebrp}/picard.jar" \
                     CollectHsMetrics \
                     I="${FINAL_BAM}" \
-                    O="${_qc}/${_s}.hs_metrics_post.txt" \
+                    O="${_qc}/${_s}_post.hs_metrics.txt" \
                     R="${_ref}" \
                     BAIT_INTERVALS="${_bait_il}" \
                     TARGET_INTERVALS="${_tgt_il}" \
-                    PER_TARGET_COVERAGE="${_qc}/${_s}.per_target_coverage_post.txt" \
+                    PER_TARGET_COVERAGE="${_qc}/${_s}_post.per_target_coverage.txt" \
                     VALIDATION_STRINGENCY=SILENT \
                     TMP_DIR="${_tmp}" \
                     VERBOSITY=WARNING \
@@ -2210,12 +2298,12 @@ process_sample() {
             ckpt_clear "$SAMPLE" "20_flagstat"
             activate_tools samtools
             log "  -> samtools flagstat [background]"
-            ( samtools flagstat "${FINAL_BAM}" > "${QC}/${SAMPLE}.flagstat.txt" ) \
+            ( samtools flagstat "${FINAL_BAM}" > "${QC}/${SAMPLE}_final.flagstat.txt" ) \
                 >> "$bg20f_log" 2>&1 &
             _BG_PIDS+=($!); _BG_NAMES+=("samtools flagstat"); _BG_LOGS+=("$bg20f_log")
 
             log "  -> samtools idxstats [background]"
-            ( samtools idxstats "${FINAL_BAM}" > "${QC}/${SAMPLE}.idxstats.txt" ) \
+            ( samtools idxstats "${FINAL_BAM}" > "${QC}/${SAMPLE}_final.idxstats.txt" ) \
                 >> "$bg20i_log" 2>&1 &
             _BG_PIDS+=($!); _BG_NAMES+=("samtools idxstats"); _BG_LOGS+=("$bg20i_log")
         fi
@@ -2237,7 +2325,7 @@ process_sample() {
                 fgbio --tmp-dir="${TMP}" --log-level=Warning \
                     ErrorRateByReadPosition \
                     --input="${FINAL_BAM}" \
-                    --output="${QC}/${SAMPLE}.post" \
+                    --output="${QC}/${SAMPLE}_post" \
                     --ref="${REFERENCE}" \
                     "${_errpost_args[@]}" \
                     --intervals="${TARGET_INTERVAL_LIST}"
@@ -2264,7 +2352,7 @@ process_sample() {
                 java -Xmx"${_jmem22}" -jar "${_ebrp22}/picard.jar" \
                     CollectAlignmentSummaryMetrics \
                     I="${FINAL_BAM}" \
-                    O="${_qc22}/${_s22}.alignment_summary_metrics_final.txt" \
+                    O="${_qc22}/${_s22}_final.alignment_summary_metrics.txt" \
                     R="${_ref22}" VALIDATION_STRINGENCY=LENIENT \
                     TMP_DIR="${_tmp22}" VERBOSITY=WARNING
             ) >> "$bg22a_log" 2>&1 &
@@ -2285,8 +2373,8 @@ process_sample() {
                 java -Xmx"${_jmem22b}" -jar "${_ebrp22b}/picard.jar" \
                     CollectInsertSizeMetrics \
                     I="${FINAL_BAM}" \
-                    O="${_qc22b}/${_s22b}.insert_size_metrics_final.txt" \
-                    H="${_qc22b}/${_s22b}.insert_size_histogram_final.pdf" \
+                    O="${_qc22b}/${_s22b}_final.insert_size_metrics.txt" \
+                    H="${_qc22b}/${_s22b}_final.insert_size_histogram.pdf" \
                     TMP_DIR="${_tmp22b}" VERBOSITY=WARNING 2>&1 || \
                     printf "[WARN] InsertSizeMetrics final non-fatal\n"
             ) >> "$bg22b_log" 2>&1 &
@@ -2306,7 +2394,7 @@ process_sample() {
                 # shellcheck disable=SC2086
                 [[ -n "$_base_mod22" ]] && module load $_base_mod22
                 module load "$_mod_sam22"
-                samtools stats "${FINAL_BAM}" > "${_qc22c}/${_s22c}.samtools_stats_final.txt"
+                samtools stats "${FINAL_BAM}" > "${_qc22c}/${_s22c}_final.samtools_stats.txt"
             ) >> "$bg22c_log" 2>&1 &
             _BG_PIDS+=($!); _BG_NAMES+=("samtools stats final"); _BG_LOGS+=("$bg22c_log")
         fi
@@ -2333,17 +2421,17 @@ process_sample() {
         _BG_PIDS=(); _BG_NAMES=(); _BG_LOGS=()
 
         if [[ "$step19_ok" == true && "$need19" == true ]]; then
-            check_output "${QC}/${SAMPLE}.hs_metrics_post.txt" "post HsMetrics"
+            check_output "${QC}/${SAMPLE}_post.hs_metrics.txt" "post HsMetrics"
             ckpt_mark "$SAMPLE" "19_hs_metrics_post"
         fi
         if [[ "$step20_ok" == true && "$need20" == true ]]; then
-            check_output "${QC}/${SAMPLE}.flagstat.txt"  "samtools flagstat"
-            check_output "${QC}/${SAMPLE}.idxstats.txt" "samtools idxstats"
+            check_output "${QC}/${SAMPLE}_final.flagstat.txt"  "samtools flagstat"
+            check_output "${QC}/${SAMPLE}_final.idxstats.txt" "samtools idxstats"
             ckpt_mark "$SAMPLE" "20_flagstat"
         fi
         if [[ "$DO_ERROR_RATE" == true && "$need21" == true ]]; then
             if [[ "$step21_ok" == true ]]; then
-                local _ep21_out="${QC}/${SAMPLE}.post.error_rate_by_read_position.txt"
+                local _ep21_out="${QC}/${SAMPLE}_post.error_rate_by_read_position.txt"
                 if [[ -f "$_ep21_out" && -s "$_ep21_out" ]]; then
                     ckpt_mark "$SAMPLE" "21_error_rate_post"
                 else
@@ -2354,18 +2442,18 @@ process_sample() {
             fi
         fi
         if [[ "$step22a_ok" == true && "$need22a" == true ]]; then
-            check_output "${QC}/${SAMPLE}.alignment_summary_metrics_final.txt" \
+            check_output "${QC}/${SAMPLE}_final.alignment_summary_metrics.txt" \
                          "AlignmentSummaryMetrics final" && \
             ckpt_mark "$SAMPLE" "22a_aln_summary_final" || \
             warn "[${SAMPLE}] AlignmentSummaryMetrics final: output missing (non-fatal)"
         fi
         if [[ "$step22b_ok" == true && "$need22b" == true ]]; then
-            [[ -f "${QC}/${SAMPLE}.insert_size_metrics_final.txt" ]] \
+            [[ -f "${QC}/${SAMPLE}_final.insert_size_metrics.txt" ]] \
                 && ckpt_mark "$SAMPLE" "22b_insert_size_final" \
                 || warn "[${SAMPLE}] InsertSizeMetrics final: output missing (non-fatal)"
         fi
         if [[ "$step22c_ok" == true && "$need22c" == true ]]; then
-            check_output "${QC}/${SAMPLE}.samtools_stats_final.txt" \
+            check_output "${QC}/${SAMPLE}_final.samtools_stats.txt" \
                          "samtools stats final" && \
             ckpt_mark "$SAMPLE" "22c_samtools_stats_final" || \
             warn "[${SAMPLE}] samtools stats final: output missing (non-fatal)"
@@ -2409,16 +2497,18 @@ report_comment: "Run: ${_PIPELINE_CMD} | ${_run_info}"
 
 extra_fn_clean_exts:
   - ".hs_metrics"
+  - ".per_target_coverage"
   - ".alignment_summary_metrics"
   - ".insert_size_metrics"
+  - ".insert_size_histogram"
   - ".samtools_stats"
   - ".flagstat"
   - ".idxstats"
   - ".cutadapt"
   - ".markdup_metrics"
-  - ".per_target_coverage"
-  - ".error_rate_by_read_position"
   - ".family_size_histogram"
+  - ".error_rate_by_read_position"
+  - ".bqsr_recal"
 
 picard_config:
   general_stats_cols:
@@ -2453,6 +2543,22 @@ main() {
     LOGFILE="${OUTPUT_DIR}/logs/pipeline_$(date '+%Y%m%d_%H%M%S').log"
     CHECKPOINT_BASE="${OUTPUT_DIR}/.checkpoints"
     mkdir -p "$CHECKPOINT_BASE"
+
+    # Create named SLURM log symlinks: {jobname}_{outdirname}_{jobid}.out/.err
+    # The #SBATCH --output=%x_%j.out path is fixed at submission time, so we
+    # create symlinks post-start to associate the logs with the output directory.
+    if [[ -n "${SLURM_JOB_ID:-}" && -n "${SLURM_SUBMIT_DIR:-}" ]]; then
+        local _outname; _outname="$(basename "${OUTPUT_DIR}")"
+        local _jobname="${SLURM_JOB_NAME:-twist_umi_preprocess}"
+        local _slurm_out="${SLURM_SUBMIT_DIR}/${_jobname}_${SLURM_JOB_ID}.out"
+        local _slurm_err="${SLURM_SUBMIT_DIR}/${_jobname}_${SLURM_JOB_ID}.err"
+        local _named_out="${SLURM_SUBMIT_DIR}/${_jobname}_${_outname}_${SLURM_JOB_ID}.out"
+        local _named_err="${SLURM_SUBMIT_DIR}/${_jobname}_${_outname}_${SLURM_JOB_ID}.err"
+        [[ -f "$_slurm_out" && ! -e "$_named_out" ]] \
+            && ln -sf "$(basename "$_slurm_out")" "$_named_out" 2>/dev/null || true
+        [[ -f "$_slurm_err" && ! -e "$_named_err" ]] \
+            && ln -sf "$(basename "$_slurm_err")" "$_named_err" 2>/dev/null || true
+    fi
 
     derive_java_mem
 
