@@ -1,12 +1,61 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_preprocess.sh                                              v2.0.10
+# twist_umi_preprocess.sh                                              v2.0.11
 #
 # FASTQ (demultiplexed, PE150) -> consensus OR UMI-aware-deduplicated BAM
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
 # AUTHOR:   Nick Veltmaat
 #
-# CHANGES IN v2.0.10:
+# CHANGES IN v2.0.11:
+#
+#   NOTE — Version corrected: should be 2.0.11 (not 2.1.0)
+#
+#   FIX — ".err: No such file or directory" error from backticks in Markdown heredoc
+#     Root cause: the Markdown pipeline_flowchart.md table contained:
+#       | Command | \`${_PIPELINE_CMD}\` |
+#     Inside an unquoted <<HEREDOC, backticks `` ` `` are COMMAND SUBSTITUTION,
+#     identical to $(...). Bash expanded ${_PIPELINE_CMD} to the full command
+#     string "slurm_script --input-dir ..." and tried to execute it, resulting
+#     in "No such file or directory". Fix: escape as \` so the heredoc emits
+#     literal backticks (Markdown code span) without any execution.
+#
+#   FIX — SLURM log naming: mv instead of symlinks
+#     Previous approach (ln -sf) created ADDITIONAL symlink files alongside
+#     the original %x_%j.out/err, giving double entries. New approach: mv
+#     renames the actual .out/.err files in-place. On Linux, mv uses the
+#     rename() syscall which changes the directory entry but not the inode;
+#     SLURM's open file descriptor continues writing to the same inode under
+#     the new name. No extra files; only one renamed file per log stream.
+#
+#   FIX — Cutadapt bare sample name in MultiQC
+#     {SAMPLE}.cutadapt.json  ? MultiQC strips .json ? {SAMPLE}.cutadapt ?
+#     strips .cutadapt ? bare {SAMPLE}. Fix: renamed to
+#     {SAMPLE}_trim.cutadapt.json ? after stripping .cutadapt ? {SAMPLE}_trim.
+#
+#   FIX — Picard bare sample names (AlignmentSummaryMetrics, HsMetrics, etc.)
+#     Root cause: MultiQC reads the SAMPLE column from INSIDE picard metrics
+#     files (populated from the BAM read group SM tag = bare {SAMPLE}),
+#     ignoring the filename entirely. This is why AlignmentSummaryMetrics and
+#     HsMetrics showed suffix-less names despite our filename renaming.
+#     Fix: use_filename_as_sample_name: true in picard_config in MultiQC YAML.
+#     MultiQC then derives sample names from filenames exclusively, giving
+#     {SAMPLE}_pre, {SAMPLE}_final, {SAMPLE}_post, {SAMPLE}_dedup, etc.
+#
+#   FIX — MarkDuplicates showing "_recalibrated" instead of "_dedup"
+#     Root cause: picard writes the INPUT BAM path in a header comment inside
+#     the metrics file (INPUT=[.../{SAMPLE}_recalibrated.bam]). MultiQC's
+#     picard MarkDuplicates parser extracts this basename as the sample name.
+#     Fix: same use_filename_as_sample_name: true — MultiQC then uses
+#     {SAMPLE}_dedup.markdup_metrics.txt ? {SAMPLE}_dedup. ?
+#
+#   EXPLANATION — Samtools bare names (suffix-less in MultiQC samtools section)
+#     samtools stats, flagstat, and idxstats files are correctly named with
+#     stage suffixes (_aligned, _final) since v2.1.0. If suffix-less names
+#     still appear, they are OLD files from a previous run in the same output
+#     directory (QC files are never deleted; checkpoints skip regeneration).
+#     To fully refresh: run with --force, or use a fresh output directory.
+#
+# CHANGES IN v2.1.0 (= v2.0.10, retroactively corrected):
 #
 #   FIX — MultiQC sample names: all QC files renamed to {SAMPLE}_{stage}.{type}.txt
 #     Root cause: MultiQC extra_fn_clean_exts removes strings from the END of
@@ -275,7 +324,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.10"
+readonly SCRIPT_VERSION="2.0.11"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
@@ -1111,7 +1160,7 @@ generate_flowchart() {
 | Version | ${SCRIPT_VERSION} |
 | Author | ${SCRIPT_AUTHOR} |
 | Generated | $(date '+%Y-%m-%dT%H:%M:%S') |
-| Command | `${_PIPELINE_CMD}` |
+| Command | \`${_PIPELINE_CMD}\` |
 | Mode | ${mode_label} |
 | BQSR | ${DO_BQSR} |
 | ErrorRateByReadPosition | ${DO_ERROR_RATE} |
@@ -1453,7 +1502,7 @@ process_sample() {
                 --quality-cutoff "${CUTADAPT_QUALITY}" \
                 --minimum-length "${CUTADAPT_MIN_LENGTH}" \
                 --cores "${EFF_THREADS}" \
-                --json "${QC}/${SAMPLE}.cutadapt.json" \
+                --json "${QC}/${SAMPLE}_trim.cutadapt.json" \
                 -o "${TRIMMED_R1}" -p "${TRIMMED_R2}" \
                 "${MERGED_R1}" "${MERGED_R2}"
         check_output "$TRIMMED_R1" "trimmed R1"
@@ -1480,7 +1529,7 @@ process_sample() {
                     --quality-cutoff "${CUTADAPT_QUALITY}" \
                     --minimum-length "${CUTADAPT_MIN_LENGTH}" \
                     --cores "${EFF_THREADS}" \
-                    --json "${QC}/${SAMPLE}.cutadapt.json" \
+                    --json "${QC}/${SAMPLE}_trim.cutadapt.json" \
                     -o "${TRIMMED_R1}" -p "${TRIMMED_R2}" \
                     "${MERGED_R1}" "${MERGED_R2}"
             check_output "$TRIMMED_R1" "trimmed R1"
@@ -2511,6 +2560,11 @@ extra_fn_clean_exts:
   - ".bqsr_recal"
 
 picard_config:
+  # Use filename for sample naming; prevents MultiQC from using the
+  # internal SAMPLE field (BAM read group SM = bare {SAMPLE}) or the
+  # INPUT= header comment ({SAMPLE}_recalibrated). This makes all picard
+  # sections show {SAMPLE}_{stage} names matching the output filenames.
+  use_filename_as_sample_name: true
   general_stats_cols:
     - MEAN_COVERAGE
     - PCT_TARGET_BASES_20X
@@ -2544,20 +2598,22 @@ main() {
     CHECKPOINT_BASE="${OUTPUT_DIR}/.checkpoints"
     mkdir -p "$CHECKPOINT_BASE"
 
-    # Create named SLURM log symlinks: {jobname}_{outdirname}_{jobid}.out/.err
-    # The #SBATCH --output=%x_%j.out path is fixed at submission time, so we
-    # create symlinks post-start to associate the logs with the output directory.
+    # Rename SLURM log files to include the output directory name.
+    # mv uses the rename() syscall: changes the directory entry, not the inode.
+    # SLURM holds the log files open by file descriptor; after mv, it continues
+    # writing to the same inode under the new name. No extra files are created.
     if [[ -n "${SLURM_JOB_ID:-}" && -n "${SLURM_SUBMIT_DIR:-}" ]]; then
         local _outname; _outname="$(basename "${OUTPUT_DIR}")"
         local _jobname="${SLURM_JOB_NAME:-twist_umi_preprocess}"
-        local _slurm_out="${SLURM_SUBMIT_DIR}/${_jobname}_${SLURM_JOB_ID}.out"
-        local _slurm_err="${SLURM_SUBMIT_DIR}/${_jobname}_${SLURM_JOB_ID}.err"
-        local _named_out="${SLURM_SUBMIT_DIR}/${_jobname}_${_outname}_${SLURM_JOB_ID}.out"
-        local _named_err="${SLURM_SUBMIT_DIR}/${_jobname}_${_outname}_${SLURM_JOB_ID}.err"
-        [[ -f "$_slurm_out" && ! -e "$_named_out" ]] \
-            && ln -sf "$(basename "$_slurm_out")" "$_named_out" 2>/dev/null || true
-        [[ -f "$_slurm_err" && ! -e "$_named_err" ]] \
-            && ln -sf "$(basename "$_slurm_err")" "$_named_err" 2>/dev/null || true
+        local _old_out="${SLURM_SUBMIT_DIR}/${_jobname}_${SLURM_JOB_ID}.out"
+        local _old_err="${SLURM_SUBMIT_DIR}/${_jobname}_${SLURM_JOB_ID}.err"
+        local _new_out="${SLURM_SUBMIT_DIR}/${_jobname}_${_outname}_${SLURM_JOB_ID}.out"
+        local _new_err="${SLURM_SUBMIT_DIR}/${_jobname}_${_outname}_${SLURM_JOB_ID}.err"
+        [[ -f "$_old_out" && ! -f "$_new_out" ]] \
+            && mv "$_old_out" "$_new_out" 2>/dev/null || true
+        [[ -f "$_old_err" && ! -f "$_new_err" ]] \
+            && mv "$_old_err" "$_new_err" 2>/dev/null || true
+        [[ -f "$_new_out" ]] && log "SLURM logs renamed: ${_new_out%.*}.{out,err}"
     fi
 
     derive_java_mem
