@@ -1,10 +1,83 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_preprocess.sh                                              v2.0.12
+# twist_umi_preprocess.sh                                              v2.0.13
 #
 # FASTQ (demultiplexed, PE150) -> consensus OR UMI-aware-deduplicated BAM
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
 # AUTHOR:   Nick Veltmaat
+#
+# CHANGES IN v2.0.13:
+#
+#   NEW — BWA-MEM2 as aligner for steps 08 and 16   (--aligner auto|bwa-mem2|bwa)
+#
+#     Is it a one-for-one replacement?  For the ALIGNMENTS: yes. bwa-mem2 is a
+#     re-implementation of the same BWA-MEM algorithm. Checked with bwa 0.7.17
+#     and bwa-mem2 2.2.1 using exactly the flags of this pipeline
+#     (-Y -K -t -R | samtools sort) on three simulated data sets (single-end;
+#     1,200 PE pairs; 1,660 PE pairs with chimeric pairs and exact repeats):
+#     0 differing alignment records (flag, position, MAPQ, CIGAR, tags).
+#     What is NOT identical, and how this version handles it:
+#       1. INDEX. bwa-mem2 cannot read a bwa index. It needs two extra files,
+#          <ref>.0123 and <ref>.bwt.2bit.64, built ONCE with:
+#              bwa-mem2 index <reference.fasta>
+#          The build needs ~28 GB RAM per Gbp of reference (~90 GB for hg38):
+#          submit it with sbatch, do not run it on a login node. The files
+#          .amb/.ann/.pac are shared with bwa; the old bwa index stays valid
+#          next to it (used for --aligner bwa and for the auto fallback).
+#       2. MEMORY. Every bwa-mem2 process loads the whole index (~10 GB for
+#          hg38 vs ~4 GB for bwa). check_ram() now budgets ~12 GB + threads/4
+#          per concurrent sample for bwa-mem2.
+#       3. EXECUTABLE. New --mod-bwamem2 NAME and --bwamem2-bin FILE. Without
+#          either, 'module avail' is searched for bwa-mem2 (best effort), then PATH.
+#       4. LOG NOISE. bwa-mem2 prints a ~90-line banner/timing block that is not
+#          [M::]-prefixed. The raw stderr of each alignment is kept in the
+#          sample tmp dir; the sample log gets only what matters (SIMD mode,
+#          main_mem time, warnings/errors). On a non-zero exit the last 300
+#          raw lines are copied into the log.
+#       5. 'auto' (default): bwa-mem2 if executable AND index are found, else
+#          bwa with a warning. Because alignments are identical, the fallback
+#          changes only speed, never results. --aligner bwa-mem2 is strict.
+#     Why was it not used from the start?  The starting script (v1.7.0,
+#     Twist DOC-001337) used bwa, the bwa index and module already existed,
+#     and bwa-mem2 needs a one-time index rebuild plus a module/binary. It
+#     should have been raised at the start instead of at v2.0.13.
+#     Expected gain: README claims 1.3-3.1x; the large end needs AVX512. Nibbler's
+#     cpu_r6515 nodes are AMD EPYC (AVX2, no AVX512): expect the lower-middle of
+#     that range. The log prints the SIMD mode actually used. (Expectation, not measured.)
+#
+#   NEW — Step 23: optional variant-calling-ready BAM   (--vcr)
+#     {SAMPLE}.{consensus|dedup}.vcr.bam = the FINAL BAM minus
+#       * supplementary records  (flag 0x800)   --vcr-drop supplementary|secondary|both [both]
+#       * secondary records      (flag 0x100)
+#       * records with MAPQ < --vcr-min-mapq    [1 = drops only MAPQ-0 reads, i.e.
+#                                                ambiguous multi-mappers; 0 = off]
+#     One 'samtools view -F <mask> [-q N]' pass. The PRIMARY record of a chimeric
+#     read stays (with its soft clip and SA tag); only the second half is removed.
+#     --vcr-only : after the VCR BAM is written, indexed and verified, AND all
+#                  post-final QC on the full BAM has finished, the full BAM and
+#                  its index are deleted. Default (without --vcr-only): keep both.
+#     QC of the VCR BAM (non-fatal): {SAMPLE}_vcr.flagstat.txt,
+#     {SAMPLE}_vcr.samtools_stats.txt, {SAMPLE}_vcr.hs_metrics.txt -> MultiQC
+#     shows {SAMPLE}_final next to {SAMPLE}_vcr, so lost coverage is visible.
+#     The log states how many records each filter removed.
+#
+#   VERIFIED — "do we discard multi-mappers?"
+#     consensus mode: only at step 13, GroupReadsByUmi --min-map-q 10. The
+#                     consensus reads are re-aligned at step 16 and NOT filtered again.
+#     dedup mode:     NO mapping-quality filter anywhere. MAPQ-0 reads and
+#                     supplementary records reach {SAMPLE}.dedup.bam.
+#     -> With --vcr they are now removed in one explicit, reported place.
+#     bwa mem writes NO secondary (0x100) records unless run with -a, which this
+#     pipeline never does; ambiguity shows up as MAPQ 0 (+ XA tag) on a primary
+#     record. '--vcr-drop secondary' is therefore harmless but a no-op here.
+#     New: --group-min-mapq INT (default 10, behaviour unchanged).
+#
+#   NOTE — The MNV question (why the defaults are what they are)
+#     Simulated PE150 data show: MNVs in unique sequence do NOT lower MAPQ and do
+#     NOT create supplementary records (those come from chimeric reads). The real
+#     risks to MNV evidence are (a) soft-clipping near read ends and (b) dense MNVs
+#     re-represented as insertion+deletion pairs by BWA-MEM. See the accompanying
+#     explanation for the numbers. Default --vcr-min-mapq is 1, not 20, for that reason.
 #
 # CHANGES IN v2.0.12:
 #
@@ -353,6 +426,14 @@
 # QUICK START (dedup, --known-sites auto-enables BQSR, shared for error rate):
 #   sbatch ... --mode dedup --error-rate \
 #     --known-sites /path/to/Homo_sapiens_assembly38.dbsnp138.vcf.gz
+#
+# QUICK START (v2.0.13: bwa-mem2 when available + variant-calling-ready BAM only):
+#   sbatch ... --mode dedup --aligner auto --vcr --vcr-only
+#   (keep both BAMs: leave out --vcr-only;  stricter MAPQ: --vcr-min-mapq 20)
+#
+# ADD THE VCR BAM TO A RUN THAT IS ALREADY FINISHED:
+#   re-run the SAME command with the SAME --output-dir plus --vcr [--vcr-only];
+#   every finished step is skipped (checkpoints) and only step 23 runs.
 # ==============================================================================
 #SBATCH --partition=cpu_r6515
 #SBATCH --job-name=twist_umi_preprocess
@@ -366,7 +447,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.12"
+readonly SCRIPT_VERSION="2.0.13"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
@@ -414,6 +495,26 @@ DO_INTERMEDIATE_CLEANUP=false
 DO_BG_QC=false
 PARALLEL_SAMPLES=1
 FORCE=false
+
+# -- Aligner (v2.0.13) ---------------------------------------------------------
+ALIGNER="auto"            # auto | bwa-mem2 | bwa   (auto: bwa-mem2 if usable, else bwa)
+MOD_BWAMEM2=""            # module name; empty = auto-detect via 'module avail', then PATH
+BWAMEM2_BIN=""            # explicit bwa-mem2 executable (overrides module / PATH)
+# Resolved once by resolve_aligner() in main(), before samples are launched:
+ALIGNER_CMD="bwa"         # command that steps 08/16 run
+ALIGNER_MODULE=""         # module loaded for the aligner ("" = none needed)
+ALIGNER_VERSION=""        # version string for logs / flowchart
+ALIGNER_REASON=""         # why this aligner was chosen
+# stderr lines dropped from the sample log: bwa [M::] progress + bwa-mem2 banner,
+# per-chunk and runtime-profile output (all tab-indented / [0000] / '* ' lines).
+# Anything else (warnings, errors) is kept.
+ALIGNER_NOISE_RE='^\[M::|^[[:space:]]|^$|^-+$|^\[0000\]|^Looking to launch|^Launching executable|^Executing in|^\* |^[0-9],[[:space:]]|^[0-9]\. Memory pre-allocation|^No\. of OMP threads|^Processor is running|^Runtime profile:|^Important parameter settings'
+
+# -- Variant-calling-ready (VCR) BAM, step 23 (v2.0.13) -------------------------
+DO_VCR=false
+VCR_DROP="both"           # supplementary | secondary | both
+VCR_MIN_MAPQ=1            # 0 = no MAPQ filter; 1 = drop only MAPQ-0 (ambiguous multi-mappers)
+VCR_ONLY=false            # true = delete the full final BAM once the VCR BAM is verified
 
 # -- Required arguments --------------------------------------------------------
 INPUT_DIR=""
@@ -552,14 +653,38 @@ OPTIONAL
   --threads     INT   Total CPUs  [default: \$SLURM_CPUS_PER_TASK or 8]
   --java-mem    STR   JVM heap, e.g. 12g  [default: auto-derived from SLURM]
   --min-reads   STR   fgbio CallDuplexConsensusReads min-reads  [default: "${MIN_READS}"]
-  --bwa-chunk   INT   bwa -K chunk size  [default: ${BWA_CHUNK}]
+  --bwa-chunk   INT   bwa / bwa-mem2 -K chunk size  [default: ${BWA_CHUNK}]
+  --group-min-mapq INT  fgbio GroupReadsByUmi --min-map-q (consensus mode)
+                        [default: ${GROUP_MIN_MAPQ}]
   --cleanup           Remove per-sample tmp directory on success
   --cleanup-intermediate  Remove large intermediates as soon as safe
   --force             Ignore checkpoints; re-run all steps
   --base-modules STR  Space-separated extra modules to load first
 
+ALIGNER  (v2.0.13)
+  --aligner STR       auto | bwa-mem2 | bwa   [default: ${ALIGNER}]
+                        auto:     bwa-mem2 if its executable AND index are found,
+                                  otherwise bwa (alignments are identical; only speed differs)
+                        bwa-mem2: require bwa-mem2; stops early with build instructions
+                        bwa:      classic bwa 0.7.x
+  --mod-bwamem2 STR   bwa-mem2 module  [default: auto-detect with 'module avail', then PATH]
+  --bwamem2-bin FILE  bwa-mem2 executable (used instead of a module)
+                      One-time index build (needs ~90 GB RAM for hg38, use sbatch):
+                        bwa-mem2 index /path/to/reference.fasta
+
+VARIANT-CALLING-READY BAM  (v2.0.13, optional step 23)
+  --vcr               Also write {SAMPLE}.{mode}.vcr.bam from the final BAM
+  --vcr-drop STR      supplementary | secondary | both  [default: ${VCR_DROP}]
+                        bwa mem writes no secondary records without -a, so for this
+                        pipeline 'secondary' removes nothing
+  --vcr-min-mapq INT  Also drop records with MAPQ < INT.  0 = off.  [default: ${VCR_MIN_MAPQ}]
+                        1 removes only MAPQ-0 reads (ambiguous multi-mappers)
+  --vcr-only          Implies --vcr. Once the VCR BAM is verified and all QC on the
+                      full BAM is done, delete the full final BAM + index.
+                      [default: keep both]
+
 MODULE OVERRIDES
-  --mod-bwa/samtools/fastqc/cutadapt/picard/fgbio/gatk/multiqc/r STR
+  --mod-bwa/bwamem2/samtools/fastqc/cutadapt/picard/fgbio/gatk/multiqc/r STR
 
   --help              Print this message and exit
 
@@ -605,6 +730,14 @@ parse_args() {
             --java-mem)              JAVA_MEM="$2";               shift 2 ;;
             --min-reads)             MIN_READS="$2";              shift 2 ;;
             --bwa-chunk)             BWA_CHUNK="$2";              shift 2 ;;
+            --group-min-mapq)        GROUP_MIN_MAPQ="$2";         shift 2 ;;
+            --aligner)               ALIGNER="$2";                shift 2 ;;
+            --mod-bwamem2)           MOD_BWAMEM2="$2";            shift 2 ;;
+            --bwamem2-bin)           BWAMEM2_BIN="$2";            shift 2 ;;
+            --vcr)                   DO_VCR=true;                 shift   ;;
+            --vcr-drop)              VCR_DROP="$2";               shift 2 ;;
+            --vcr-min-mapq)          VCR_MIN_MAPQ="$2";           shift 2 ;;
+            --vcr-only)              VCR_ONLY=true; DO_VCR=true;  shift   ;;
             --parallel-samples)      PARALLEL_SAMPLES="$2";       shift 2 ;;
             --bg-qc)                 DO_BG_QC=true;               shift   ;;
             --cleanup)               DO_CLEANUP=true;             shift   ;;
@@ -664,8 +797,15 @@ check_ram() {
     local eff_threads=$(( THREADS / PARALLEL_SAMPLES ))
     eff_threads=$(( eff_threads < 1 ? 1 : eff_threads ))
 
-    # bwa: hg38 index ~3 GB + ~0.5 GB per thread
-    local bwa_gb=$(( 3 + eff_threads / 2 ))
+    # aligner memory (v2.0.13): bwa hg38 index ~3 GB + ~0.5 GB per thread;
+    # bwa-mem2 loads the whole index into every process (~10 GB for hg38) plus
+    # per-thread buffers, and processes cannot share it -> ~12 GB + threads/4.
+    local bwa_gb
+    if [[ "$ALIGNER" == "bwa-mem2" ]]; then
+        bwa_gb=$(( 12 + eff_threads / 4 ))
+    else
+        bwa_gb=$(( 3 + eff_threads / 2 ))
+    fi
     # JVM: heap + ~50% GC/metaspace overhead
     local java_gb=$(( heap_gb + heap_gb / 2 ))
 
@@ -692,7 +832,7 @@ check_ram() {
 
     if [[ $avail_gb -gt 0 ]]; then
         log "RAM check: ${avail_gb} GB available | ~${total_est} GB estimated"
-        log "  (${PARALLEL_SAMPLES} x ~${per_sample_est} GB/sample | bwa~${bwa_gb} + java~${java_gb} + overhead | ${PIPELINE_MODE} mode)"
+        log "  (${PARALLEL_SAMPLES} x ~${per_sample_est} GB/sample | ${ALIGNER}~${bwa_gb} + java~${java_gb} + overhead | ${PIPELINE_MODE} mode)"
         if (( total_est > avail_gb )); then
             local safe_n=$(( avail_gb / per_sample_est ))
             [[ $safe_n -lt 1 ]] && safe_n=1
@@ -745,11 +885,18 @@ validate_inputs() {
     elif [[ -f "${REFERENCE}.dict"        ]]; then REFERENCE_DICT="${REFERENCE}.dict"
     else die ".dict not found for ${REFERENCE}"; fi
 
-    local bwt_found=false
-    for _bwt in "${REFERENCE}.bwt" "${REFERENCE%.fa}.bwt" "${REFERENCE%.fasta}.bwt"; do
-        [[ -f "$_bwt" ]] && { bwt_found=true; break; }
-    done
-    [[ "$bwt_found" == true ]] || die "BWA index (.bwt) not found."
+    # v2.0.13: the aligner index check moved to resolve_aligner(), because the
+    # required files depend on the aligner (bwa: .bwt/.sa; bwa-mem2: .0123 and
+    # .bwt.2bit.64) and the aligner can only be resolved once modules work.
+
+    [[ "$ALIGNER" == "auto" || "$ALIGNER" == "bwa-mem2" || "$ALIGNER" == "bwa" ]] \
+        || die "--aligner must be 'auto', 'bwa-mem2' or 'bwa' (got: '${ALIGNER}')"
+    [[ "$VCR_DROP" == "supplementary" || "$VCR_DROP" == "secondary" || "$VCR_DROP" == "both" ]] \
+        || die "--vcr-drop must be 'supplementary', 'secondary' or 'both' (got: '${VCR_DROP}')"
+    [[ "$VCR_MIN_MAPQ" =~ ^[0-9]+$ ]] \
+        || die "--vcr-min-mapq must be a non-negative integer (got: '${VCR_MIN_MAPQ}')"
+    [[ "$GROUP_MIN_MAPQ" =~ ^[0-9]+$ ]] \
+        || die "--group-min-mapq must be a non-negative integer (got: '${GROUP_MIN_MAPQ}')"
 
     for vcf in "${KNOWN_SITES_LIST[@]+"${KNOWN_SITES_LIST[@]}"}"; do
         [[ -f "$vcf" ]] || die "--known-sites VCF not found: ${vcf}"
@@ -821,7 +968,13 @@ activate_tools() {
         # shellcheck disable=SC2086
         [[ -n "$BASE_MODULES" ]] && module load $BASE_MODULES
         case "$toolset" in
-            bwa)      module load "$MOD_BWA"      "$MOD_SAMTOOLS" ;;
+            bwa)      # v2.0.13: toolset 'bwa' = whichever aligner resolve_aligner() chose
+                      if [[ "$ALIGNER" == "bwa-mem2" ]]; then
+                          if [[ -n "$ALIGNER_MODULE" ]]; then module load "$ALIGNER_MODULE"; fi
+                          module load "$MOD_SAMTOOLS"
+                      else
+                          module load "$MOD_BWA" "$MOD_SAMTOOLS"
+                      fi ;;
             fastqc)   module load "$MOD_FASTQC"                   ;;
             cutadapt) module load "$MOD_CUTADAPT"                 ;;
             picard)   module load "$MOD_PICARD"   "$MOD_SAMTOOLS" ;;
@@ -859,10 +1012,434 @@ probe_modules() {
         if load_r_module; then log "  [OK] R"
         else warn "  [WARN] R unavailable; InsertSizeMetrics PDF skipped"; fi
     fi
+    # v2.0.13: activate_tools() cannot see a failed 'module load' (it always returns
+    # 0), so check explicitly that the chosen aligner and samtools are on PATH.
+    _LAST_TOOLSET=""; activate_tools bwa
+    command -v "${ALIGNER_CMD}" >/dev/null 2>&1 \
+        || { error "  [FAIL] aligner '${ALIGNER_CMD}' not found after loading its module(s)"; (( failed++ )) || true; }
+    command -v samtools >/dev/null 2>&1 \
+        || { error "  [FAIL] samtools not found after loading ${MOD_SAMTOOLS}"; (( failed++ )) || true; }
     { module purge 2>/dev/null || true; } >> "${LOGFILE:-/dev/null}" 2>&1
     set -euo pipefail; _LAST_TOOLSET=""
     [[ $failed -gt 0 ]] && die "${failed} module group(s) failed."
     log "Module probe passed"
+}
+
+# ==============================================================================
+# ALIGNER RESOLUTION  (v2.0.13)
+# Decides ONCE, in the parent shell before any sample is launched, whether steps
+# 08 and 16 use bwa-mem2 or bwa. Sets ALIGNER (bwa-mem2|bwa), ALIGNER_CMD,
+# ALIGNER_MODULE, ALIGNER_VERSION, ALIGNER_REASON.
+#   --aligner bwa       -> bwa; stop if the bwa index is incomplete
+#   --aligner bwa-mem2  -> bwa-mem2; stop (with build instructions) if the
+#                          executable or the bwa-mem2 index is missing
+#   --aligner auto      -> bwa-mem2 if executable AND index exist, else bwa
+# Alignments are identical, so an automatic fallback changes speed, not results.
+# ==============================================================================
+
+# true if ${REFERENCE}.EXT exists and is non-empty for every EXT given
+_has_index_files() {
+    local ext
+    for ext in "$@"; do
+        [[ -s "${REFERENCE}.${ext}" ]] || return 1
+    done
+    return 0
+}
+
+# prints the missing index suffixes (".0123 .bwt.2bit.64 ..."), space separated
+_missing_index_files() {
+    local ext out=""
+    for ext in "$@"; do
+        [[ -s "${REFERENCE}.${ext}" ]] || out+=".${ext} "
+    done
+    printf '%s' "${out% }"
+}
+
+_load_base_modules() {
+    [[ -n "$BASE_MODULES" ]] || return 0
+    local -a _bm=()
+    IFS=' ' read -ra _bm <<< "$BASE_MODULES"
+    module load "${_bm[@]}"
+}
+
+# Best-effort search of 'module avail' for a bwa-mem2 module (any capitalisation).
+# Prints the highest version found, or nothing.
+_detect_bwamem2_module() {
+    local found=""
+    found=$( { module -t avail 2>&1 || true; } \
+        | tr -d '\r' \
+        | sed 's/[[:space:]]*(.*)$//' \
+        | grep -iE '^bwa[-_]?mem2/' \
+        | sort -V | tail -n 1 ) || found=""
+    printf '%s' "$found"
+}
+
+# Sets _BM2_CMD, _BM2_MODULE, _BM2_WHY. Returns 0 if a bwa-mem2 executable is usable.
+_probe_bwamem2_exe() {
+    _BM2_CMD=""; _BM2_MODULE=""; _BM2_WHY=""
+    if [[ -n "$BWAMEM2_BIN" ]]; then
+        if [[ -f "$BWAMEM2_BIN" && -x "$BWAMEM2_BIN" ]]; then
+            _BM2_CMD="$BWAMEM2_BIN"; return 0
+        fi
+        _BM2_WHY="--bwamem2-bin is not an executable file: ${BWAMEM2_BIN}"
+        return 1
+    fi
+    local cand="$MOD_BWAMEM2"
+    [[ -n "$cand" ]] || cand="$(_detect_bwamem2_module)"
+    if [[ -n "$cand" ]]; then
+        # test in a subshell so a failed load cannot disturb this shell
+        if ( module purge 2>/dev/null || true
+             _load_base_modules
+             module load "$cand"
+             command -v bwa-mem2 ) >/dev/null 2>&1; then
+            _BM2_CMD="bwa-mem2"; _BM2_MODULE="$cand"; return 0
+        fi
+        _BM2_WHY="module '${cand}' could not be loaded or provides no bwa-mem2 executable"
+    fi
+    if command -v bwa-mem2 >/dev/null 2>&1; then
+        _BM2_CMD="bwa-mem2"; return 0
+    fi
+    [[ -n "$_BM2_WHY" ]] || _BM2_WHY="no bwa-mem2 module found with 'module avail' and no bwa-mem2 on PATH"
+    return 1
+}
+
+_use_aligner_bwa() {
+    ALIGNER="bwa"; ALIGNER_CMD="bwa"; ALIGNER_MODULE="$MOD_BWA"
+    ALIGNER_VERSION="$(echo "$MOD_BWA" | sed 's|.*/||;s/-.*//')"
+    ALIGNER_REASON="$1"
+}
+
+_use_aligner_bwamem2() {
+    ALIGNER="bwa-mem2"; ALIGNER_CMD="$_BM2_CMD"; ALIGNER_MODULE="$_BM2_MODULE"
+    local v=""
+    # ask the binary itself (stdout = bare version; the banner goes to stderr)
+    v="$( ( module purge 2>/dev/null || true
+            _load_base_modules || true
+            if [[ -n "$_BM2_MODULE" ]]; then module load "$_BM2_MODULE"; fi
+            "$_BM2_CMD" version 2>/dev/null | tail -n 1 ) 2>/dev/null )" || v=""
+    v="$(printf '%s' "$v" | tr -d '[:space:]')"
+    [[ "$v" =~ ^[0-9]+\.[0-9]+ ]] || v="$(echo "${_BM2_MODULE:-}" | sed 's|.*/||;s/-.*//')"
+    ALIGNER_VERSION="${v:-unknown}"
+    ALIGNER_REASON="$1"
+}
+
+resolve_aligner() {
+    local bm2_idx_ok=false bwa_idx_ok=false bm2_exe_ok=false
+    local bm2_idx_missing bwa_idx_missing
+    bm2_idx_missing="$(_missing_index_files 0123 amb ann pac bwt.2bit.64)"
+    bwa_idx_missing="$(_missing_index_files amb ann bwt pac sa)"
+    [[ -z "$bm2_idx_missing" ]] && bm2_idx_ok=true
+    [[ -z "$bwa_idx_missing" ]] && bwa_idx_ok=true
+    if [[ "$ALIGNER" != "bwa" ]]; then
+        _probe_bwamem2_exe && bm2_exe_ok=true
+    fi
+
+    case "$ALIGNER" in
+        bwa)
+            if [[ "$bwa_idx_ok" != true ]]; then
+                error "--aligner bwa: bwa index files missing next to ${REFERENCE}: ${bwa_idx_missing}"
+                die   "Build with: bwa index ${REFERENCE}"
+            fi
+            _use_aligner_bwa "requested with --aligner bwa"
+            ;;
+        bwa-mem2)
+            if [[ "$bm2_exe_ok" != true ]]; then
+                error "--aligner bwa-mem2: ${_BM2_WHY}"
+                error "  Find a module : module spider bwa-mem2    (then --mod-bwamem2 NAME)"
+                error "  or a binary   : --bwamem2-bin /path/to/bwa-mem2"
+                die   "Or use --aligner bwa (identical alignments, slower)."
+            fi
+            if [[ "$bm2_idx_ok" != true ]]; then
+                error "--aligner bwa-mem2: index files missing next to ${REFERENCE}: ${bm2_idx_missing}"
+                error "  One-time build (~28 GB RAM per Gbp = ~90 GB for hg38; submit with sbatch):"
+                error "    bwa-mem2 index ${REFERENCE}"
+                die   "Or use --aligner bwa (identical alignments, slower) / --aligner auto."
+            fi
+            _use_aligner_bwamem2 "requested with --aligner bwa-mem2"
+            ;;
+        auto)
+            if [[ "$bm2_exe_ok" == true && "$bm2_idx_ok" == true ]]; then
+                _use_aligner_bwamem2 "auto: bwa-mem2 executable and index found"
+            elif [[ "$bwa_idx_ok" == true ]]; then
+                local why=""
+                [[ "$bm2_exe_ok" == true ]] || why+="${_BM2_WHY}; "
+                [[ "$bm2_idx_ok" == true ]] || why+="bwa-mem2 index missing (${bm2_idx_missing}); "
+                warn "auto: using classic bwa instead of bwa-mem2 -- ${why%; }"
+                warn "  Alignments are identical, only slower. To use bwa-mem2, build its index once"
+                warn "  (~90 GB RAM for hg38, use sbatch):  bwa-mem2 index ${REFERENCE}"
+                _use_aligner_bwa "auto fallback: ${why%; }"
+            else
+                error "No usable aligner index for ${REFERENCE}"
+                error "  bwa index files missing     : ${bwa_idx_missing}   (next to ${REFERENCE})"
+                error "  bwa-mem2 index files missing: ${bm2_idx_missing}   (next to ${REFERENCE})"
+                die   "Build one of them: 'bwa index ${REFERENCE}' or 'bwa-mem2 index ${REFERENCE}'"
+            fi
+            ;;
+    esac
+    log "Aligner   : ${ALIGNER} ${ALIGNER_VERSION}  (cmd=${ALIGNER_CMD}${ALIGNER_MODULE:+, module=${ALIGNER_MODULE}})"
+    log "            ${ALIGNER_REASON}"
+}
+
+# ==============================================================================
+# ALIGN + SORT  (steps 08 and 16)
+#   align_and_sort THREADS SORT_THREADS OUT_BAM SORT_TMP_PREFIX R1 R2 [RG_STRING]
+# Same command line for bwa and bwa-mem2. Raw aligner stderr goes to
+# <SORT_TMP_PREFIX>.aligner.stderr; the sample log only gets what matters.
+# Returns the pipeline exit status (non-zero if either the aligner or sort failed).
+# ==============================================================================
+_log_aligner_stderr() {
+    local f="$1" rc="$2"
+    [[ -s "$f" ]] || return 0
+    {
+        if [[ "$rc" -ne 0 ]]; then
+            echo "---- ${ALIGNER_CMD} failed (exit ${rc}); last 300 stderr lines ----"
+            tail -n 300 "$f"
+            echo "---- end of ${ALIGNER_CMD} stderr ----"
+        else
+            grep -m1 -E '^Executing in' "$f" | sed 's/!//g; s/^/  [aligner] /' || true
+            grep -E 'Time taken for main_mem function' "$f" | sed 's/^[[:space:]]*/  [aligner] /' || true
+            grep -Ev "${ALIGNER_NOISE_RE}" "$f" || true
+        fi
+    } >> "${LOGFILE}"
+}
+
+align_and_sort() {
+    local threads="$1" sort_threads="$2" out_bam="$3" sort_tmp="$4"
+    local r1="$5" r2="$6" rg="${7:-}"
+    local -a rg_args=()
+    [[ -n "$rg" ]] && rg_args=(-R "$rg")
+    local errlog="${sort_tmp}.aligner.stderr"
+    command -v "${ALIGNER_CMD}" >/dev/null 2>&1 \
+        || { error "Aligner '${ALIGNER_CMD}' is not on PATH (toolset not activated?)"; return 1; }
+    local rc=0
+    "${ALIGNER_CMD}" mem -Y -K "${BWA_CHUNK}" -t "${threads}" \
+        "${rg_args[@]+"${rg_args[@]}"}" \
+        "${REFERENCE}" "${r1}" "${r2}" 2> "${errlog}" \
+    | samtools sort -@ "${sort_threads}" -T "${sort_tmp}" \
+        -o "${out_bam}" - 2>> "${LOGFILE}" \
+    || rc=$?
+    _log_aligner_stderr "${errlog}" "${rc}"
+    return "${rc}"
+}
+
+# ==============================================================================
+# STEP 23 -- VARIANT-CALLING-READY (VCR) BAM   [optional, v2.0.13]
+#   vcr_step SAMPLE FINAL_BAM QC_DIR TMP_DIR THREADS
+#
+#   {SAMPLE}.{mode}.vcr.bam  =  FINAL_BAM
+#                               minus records with flag 0x800 and/or 0x100  (--vcr-drop)
+#                               minus records with MAPQ < --vcr-min-mapq    (0 = off)
+#   done in ONE 'samtools view -F <mask> [-q N]' pass. Primary records of
+#   chimeric reads are kept (soft clip + SA tag intact); only the second
+#   half-alignment (supplementary record) is removed.
+#
+#   Order of work: create + index + verify (fatal if it fails)
+#                  -> flagstat (needed for the summary)
+#                  -> samtools stats + CollectHsMetrics in the background (non-fatal)
+#                  -> optional deletion of the full BAM (--vcr-only)
+#   Checkpoints: 23_vcr_bam, 23b_vcr_flagstat, 23c_vcr_stats, 23d_vcr_hsmetrics
+#   QC files   : {SAMPLE}_vcr.flagstat.txt, {SAMPLE}_vcr.samtools_stats.txt,
+#                {SAMPLE}_vcr.hs_metrics.txt, {SAMPLE}_vcr_filter_mqc.tsv
+#                (every name carries the _vcr stage tag: never a bare sample name)
+# ==============================================================================
+# flagstat lines read "<QC-passed> + <QC-failed> <label>"; the sum of both is used
+_fs_total()         { awk '/ in total /{print $1+$3; exit}' "$1" 2>/dev/null || true; }
+_fs_secondary()     { awk '/ secondary$/{print $1+$3; exit}' "$1" 2>/dev/null || true; }
+_fs_supplementary() { awk '/ supplementary$/{print $1+$3; exit}' "$1" 2>/dev/null || true; }
+_fs_mapped()        { awk '/^[0-9]+ \+ [0-9]+ mapped \(/{print $1+$3; exit}' "$1" 2>/dev/null || true; }
+
+# checkpoint marker present on disk (ckpt_done() answers false under --force)
+_ckpt_exists() { [[ -f "${CHECKPOINT_BASE}/${1}/${2}.done" ]]; }
+
+vcr_step() {
+    local SAMPLE="$1" FINAL_BAM="$2" QC="$3" TMP="$4" THREADS="$5"
+    local VCR_BAM="${FINAL_BAM%.bam}.vcr.bam"
+    local VCR_BAI="${VCR_BAM%.bam}.bai"
+    local mask
+    case "$VCR_DROP" in
+        supplementary) mask=2048 ;;
+        secondary)     mask=256  ;;
+        *)             mask=2304 ;;
+    esac
+
+    step "[${SAMPLE}] Step 23 -- variant-calling-ready BAM"
+    if ckpt_done "$SAMPLE" "23_vcr_bam" && [[ -s "$VCR_BAM" ]]; then
+        log "Step 23 already done, skipping"
+    else
+        ckpt_clear "$SAMPLE" "23_vcr_bam"
+        [[ -s "$FINAL_BAM" ]] \
+            || die "[${SAMPLE}] Step 23: final BAM not found (${FINAL_BAM}); cannot build the VCR BAM. Re-run with --force."
+        activate_tools samtools
+        local partial="${TMP}/${SAMPLE}.vcr.partial.bam"
+        local -a q_args=()
+        (( VCR_MIN_MAPQ > 0 )) && q_args=(-q "${VCR_MIN_MAPQ}")
+        rm -f "$partial" "$VCR_BAM" "$VCR_BAI"
+        log "  -> samtools view -F ${mask}${q_args[0]:+ -q ${VCR_MIN_MAPQ}}   (drop=${VCR_DROP}, min MAPQ=${VCR_MIN_MAPQ})"
+        if ! samtools view -@ "${THREADS}" -b -F "${mask}" "${q_args[@]+"${q_args[@]}"}" \
+                -o "${partial}" "${FINAL_BAM}" >> "${LOGFILE}" 2>&1; then
+            die "[${SAMPLE}] Step 23: samtools view (VCR filter) failed"
+        fi
+        samtools quickcheck -v "${partial}" >> "${LOGFILE}" 2>&1 \
+            || die "[${SAMPLE}] Step 23: VCR BAM failed samtools quickcheck (truncated?)"
+        mv "${partial}" "${VCR_BAM}"
+        if ! samtools index -@ "${THREADS}" "${VCR_BAM}" "${VCR_BAI}" >> "${LOGFILE}" 2>&1; then
+            die "[${SAMPLE}] Step 23: samtools index of the VCR BAM failed"
+        fi
+        check_output "$VCR_BAM" "VCR BAM"
+        ckpt_mark "$SAMPLE" "23_vcr_bam"
+    fi
+
+    # ---- 23b: flagstat of the VCR BAM (foreground, quick; needed for the summary)
+    local fs_vcr="${QC}/${SAMPLE}_vcr.flagstat.txt"
+    local fs_fin="${QC}/${SAMPLE}_final.flagstat.txt"
+    if ! ckpt_done "$SAMPLE" "23b_vcr_flagstat" || [[ ! -s "$fs_vcr" ]]; then
+        ckpt_clear "$SAMPLE" "23b_vcr_flagstat"
+        activate_tools samtools
+        if samtools flagstat -@ "${THREADS}" "${VCR_BAM}" > "${fs_vcr}" 2>> "${LOGFILE}" && [[ -s "$fs_vcr" ]]; then
+            ckpt_mark "$SAMPLE" "23b_vcr_flagstat"
+        else
+            warn "[${SAMPLE}] samtools flagstat (VCR) failed (non-fatal)"
+        fi
+    fi
+
+    # ---- filter summary: log + MultiQC custom-content table (non-fatal)
+    local mqc_tsv="${QC}/${SAMPLE}_vcr_filter_mqc.tsv"
+    if [[ ! -s "$mqc_tsv" ]]; then
+        if [[ ! -s "$fs_fin" && -s "$FINAL_BAM" ]]; then
+            activate_tools samtools
+            samtools flagstat -@ "${THREADS}" "${FINAL_BAM}" > "${TMP}/${SAMPLE}_final.flagstat.tmp" 2>> "${LOGFILE}" \
+                && fs_fin="${TMP}/${SAMPLE}_final.flagstat.tmp" || true
+        fi
+        if [[ -s "$fs_fin" && -s "$fs_vcr" ]]; then
+            local n_in n_out n_sup n_sec m_in m_out
+            n_in="$(_fs_total "$fs_fin")";          n_in="${n_in:-0}"
+            n_out="$(_fs_total "$fs_vcr")";         n_out="${n_out:-0}"
+            n_sup="$(_fs_supplementary "$fs_fin")"; n_sup="${n_sup:-0}"
+            n_sec="$(_fs_secondary "$fs_fin")";     n_sec="${n_sec:-0}"
+            m_in="$(_fs_mapped "$fs_fin")";         m_in="${m_in:-$n_in}"
+            m_out="$(_fs_mapped "$fs_vcr")";        m_out="${m_out:-$n_out}"
+            local rm_sup=0 rm_sec=0
+            [[ "$VCR_DROP" != "secondary"     ]] && rm_sup="$n_sup"
+            [[ "$VCR_DROP" != "supplementary" ]] && rm_sec="$n_sec"
+            local rm_other=$(( n_in - rm_sup - rm_sec - n_out ))
+            (( rm_other < 0 )) && rm_other=0
+            # unmapped records (MAPQ 0) are swept out by any -q >= 1 filter
+            local rm_unm=$(( (n_in - m_in) - (n_out - m_out) ))
+            (( rm_unm < 0 )) && rm_unm=0
+            (( rm_unm > rm_other )) && rm_unm="$rm_other"
+            local rm_mapq=$(( rm_other - rm_unm ))
+            local pct
+            pct="$(awk -v a="$n_out" -v b="$n_in" 'BEGIN{ if (b>0) printf "%.2f", 100*a/b; else print "NA" }')"
+            log "  [${SAMPLE}] VCR filter summary  (drop=${VCR_DROP}, min MAPQ=${VCR_MIN_MAPQ})"
+            log "      input records          : ${n_in}"
+            log "      supplementary removed  : ${rm_sup}   (flag 0x800)"
+            log "      secondary removed      : ${rm_sec}   (flag 0x100)"
+            log "      unmapped removed       : ${rm_unm}   (MAPQ 0, only if min MAPQ >= 1)"
+            log "      MAPQ-filtered (mapped) : ${rm_mapq}   (MAPQ < ${VCR_MIN_MAPQ}: ambiguous multi-mappers)"
+            log "      output records         : ${n_out}   (${pct} % of input)"
+            if [[ "$n_out" -eq 0 ]]; then
+                warn "[${SAMPLE}] VCR BAM contains no records -- check --vcr-drop / --vcr-min-mapq"
+            fi
+            {
+                printf '# id: "vcr_filter"\n'
+                printf '# section_name: "VCR filter (step 23)"\n'
+                printf '# description: "Records removed from the final BAM to make the variant-calling-ready BAM (drop=%s, min MAPQ=%s). Sample name = {SAMPLE}_vcr."\n' "$VCR_DROP" "$VCR_MIN_MAPQ"
+                printf '# plot_type: "table"\n'
+                printf 'Sample\tInput_records\tSupplementary_removed\tSecondary_removed\tUnmapped_removed\tMAPQ_removed\tOutput_records\tPercent_kept\n'
+                printf '%s_vcr\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                    "$SAMPLE" "$n_in" "$rm_sup" "$rm_sec" "$rm_unm" "$rm_mapq" "$n_out" "$pct"
+            } > "$mqc_tsv" || warn "[${SAMPLE}] could not write ${mqc_tsv} (non-fatal)"
+        else
+            warn "[${SAMPLE}] VCR filter summary skipped: flagstat of final and/or VCR BAM unavailable (non-fatal)"
+        fi
+    fi
+
+    # ---- 23c/23d: samtools stats + CollectHsMetrics on the VCR BAM (background, non-fatal)
+    local -a vp=() vn=() vl=()
+    local need_stats=true need_hs=true
+    if ckpt_done "$SAMPLE" "23c_vcr_stats" && [[ -s "${QC}/${SAMPLE}_vcr.samtools_stats.txt" ]]; then need_stats=false; fi
+    if ckpt_done "$SAMPLE" "23d_vcr_hsmetrics" && [[ -s "${QC}/${SAMPLE}_vcr.hs_metrics.txt" ]]; then need_hs=false; fi
+
+    if [[ "$need_stats" == true ]]; then
+        ckpt_clear "$SAMPLE" "23c_vcr_stats"
+        local lg_c="${TMP}/bg_23c_vcr_stats.log"
+        local _sam="$MOD_SAMTOOLS"
+        log "  -> samtools stats (VCR) [background]"
+        (
+            set -euo pipefail
+            module purge 2>/dev/null || true
+            _load_base_modules
+            module load "$_sam"
+            samtools stats "${VCR_BAM}" > "${QC}/${SAMPLE}_vcr.samtools_stats.txt"
+        ) >> "$lg_c" 2>&1 &
+        vp+=($!); vn+=("samtools stats VCR"); vl+=("$lg_c")
+    fi
+    if [[ "$need_hs" == true ]]; then
+        ckpt_clear "$SAMPLE" "23d_vcr_hsmetrics"
+        activate_tools picard
+        local lg_d="${TMP}/bg_23d_vcr_hs.log"
+        local _ebrp="$EBROOTPICARD" _jm="$JAVA_MEM"
+        log "  -> CollectHsMetrics (VCR) [background]"
+        (
+            java -Xmx"${_jm}" -jar "${_ebrp}/picard.jar" CollectHsMetrics \
+                I="${VCR_BAM}" \
+                O="${QC}/${SAMPLE}_vcr.hs_metrics.txt" \
+                R="${REFERENCE}" \
+                BAIT_INTERVALS="${BAIT_INTERVAL_LIST}" \
+                TARGET_INTERVALS="${TARGET_INTERVAL_LIST}" \
+                PER_TARGET_COVERAGE="${QC}/${SAMPLE}_vcr.per_target_coverage.txt" \
+                VALIDATION_STRINGENCY=SILENT TMP_DIR="${TMP}" VERBOSITY=WARNING \
+                COVERAGE_CAP=100000
+        ) >> "$lg_d" 2>&1 &
+        vp+=($!); vn+=("CollectHsMetrics VCR"); vl+=("$lg_d")
+    fi
+    if [[ ${#vp[@]} -gt 0 ]]; then
+        local i
+        for i in "${!vp[@]}"; do
+            if wait "${vp[$i]}"; then
+                log "  [OK] ${vn[$i]}"
+                case "${vn[$i]}" in
+                    "samtools stats VCR")
+                        if [[ -s "${QC}/${SAMPLE}_vcr.samtools_stats.txt" ]]; then ckpt_mark "$SAMPLE" "23c_vcr_stats"
+                        else warn "[${SAMPLE}] samtools stats (VCR): output missing (non-fatal)"; fi ;;
+                    "CollectHsMetrics VCR")
+                        if [[ -s "${QC}/${SAMPLE}_vcr.hs_metrics.txt" ]]; then ckpt_mark "$SAMPLE" "23d_vcr_hsmetrics"
+                        else warn "[${SAMPLE}] CollectHsMetrics (VCR): output missing (non-fatal)"; fi ;;
+                esac
+            else
+                warn "  ${vn[$i]} FAILED (non-fatal)"
+            fi
+            [[ -f "${vl[$i]}" ]] && { cat "${vl[$i]}" >> "${LOGFILE}"; rm -f "${vl[$i]}"; }
+        done
+    fi
+
+    # ---- --vcr-only: remove the full final BAM, but only when it is safe
+    if [[ "$VCR_ONLY" == true ]]; then
+        if [[ ! -e "$FINAL_BAM" ]]; then
+            log "[${SAMPLE}] --vcr-only: full BAM already removed earlier"
+        else
+            local blockers=""
+            [[ -s "$VCR_BAM" && -s "$VCR_BAI" ]] || blockers+="VCR BAM/index missing; "
+            samtools quickcheck "$VCR_BAM" >/dev/null 2>&1 || blockers+="VCR BAM fails samtools quickcheck; "
+            _ckpt_exists "$SAMPLE" "23_vcr_bam"         || blockers+="step 23 not marked done; "
+            local _ck
+            for _ck in 19_hs_metrics_post 20_flagstat 22a_aln_summary_final 22b_insert_size_final 22c_samtools_stats_final; do
+                _ckpt_exists "$SAMPLE" "$_ck" || blockers+="${_ck} not finished; "
+            done
+            if [[ "$DO_ERROR_RATE" == true ]]; then
+                _ckpt_exists "$SAMPLE" "21_error_rate_post" || blockers+="21_error_rate_post not finished; "
+            fi
+            if [[ -z "$blockers" ]]; then
+                local sz
+                sz="$(du -sh "$FINAL_BAM" 2>/dev/null | awk '{print $1}')" || sz="?"
+                rm -f "$FINAL_BAM" "${FINAL_BAM%.bam}.bai" "${FINAL_BAM}.bai"
+                log "[${SAMPLE}] --vcr-only: removed full BAM ${FINAL_BAM##*/} [${sz}]; kept ${VCR_BAM##*/}"
+            else
+                warn "[${SAMPLE}] --vcr-only: full BAM KEPT (${FINAL_BAM##*/}) because: ${blockers%; }"
+                warn "[${SAMPLE}]   Re-run the same command: finished steps are skipped and the removal is retried."
+            fi
+        fi
+    fi
 }
 
 # ==============================================================================
@@ -1028,8 +1605,12 @@ generate_flowchart() {
     log "Generating pipeline flowchart: ${md_out}"
     log "                               ${html_out}"
 
-    local bwa_v sam_v fqc_v cut_v pic_v fgb_v gat_v
-    bwa_v=$(echo "$MOD_BWA"      | sed 's|.*/||;s/-.*//')
+    local aln_v sam_v fqc_v cut_v pic_v fgb_v gat_v
+    aln_v="${ALIGNER} ${ALIGNER_VERSION}"
+    local vcr_mask=2304 vcr_q=""
+    [[ "$VCR_DROP" == "supplementary" ]] && vcr_mask=2048
+    [[ "$VCR_DROP" == "secondary"     ]] && vcr_mask=256
+    [[ "$VCR_MIN_MAPQ" -gt 0 ]] && vcr_q=" -q ${VCR_MIN_MAPQ}"
     sam_v=$(echo "$MOD_SAMTOOLS" | sed 's|.*/||;s/-.*//')
     fqc_v=$(echo "$MOD_FASTQC"   | sed 's|.*/||;s/-.*//')
     cut_v=$(echo "$MOD_CUTADAPT" | sed 's|.*/||;s/-.*//')
@@ -1059,7 +1640,7 @@ generate_flowchart() {
     S05["05 FastqToSam [FG]<br/>picard '"${pic_v}"'<br/>unaligned.bam"]:::fg
     S06["06 UMI extraction [FG]<br/>fgbio '"${fgb_v}"'<br/>auto: header?CopyUmiFromReadName<br/>or inline?ExtractUmisFromBam<br/>unaligned_umi.bam"]:::fg
     S07["07 SamToFastq [FG]<br/>picard '"${pic_v}"'<br/>align_R1/R2.fastq.gz"]:::fg
-    S08["08 bwa mem + samtools sort [FG]<br/>bwa '"${bwa_v}"' + samtools '"${sam_v}"'<br/>aligned.bam"]:::fg
+    S08["08 '"${ALIGNER}"' mem + samtools sort [FG]<br/>'"${aln_v}"' + samtools '"${sam_v}"'<br/>aligned.bam"]:::fg
     S08b["08b samtools stats [BG]<br/>samtools '"${sam_v}"'<br/>{S}.samtools_stats.txt"]:::bg
     S09["09 MergeBamAlignment [FG]<br/>picard '"${pic_v}"'<br/>merged.bam"]:::fg'
 
@@ -1078,7 +1659,7 @@ generate_flowchart() {
     S13[\"13 GroupReadsByUmi [FG]<br/>fgbio ${fgb_v}<br/>grouped.bam<br/>{S}_grouped.family_size_histogram.txt\"]:::fg
     S14[\"14 CallDuplexConsensusReads [FG]<br/>fgbio ${fgb_v}<br/>consensus_unaligned.bam\"]:::fg
     S15[\"15 SamToFastq consensus [FG]<br/>picard ${pic_v}<br/>consensus_R1/R2.fastq.gz\"]:::fg
-    S16[\"16 bwa mem consensus [FG]<br/>bwa ${bwa_v} + samtools ${sam_v}<br/>consensus_aligned.bam\"]:::fg
+    S16[\"16 ${ALIGNER} mem consensus [FG]<br/>${aln_v} + samtools ${sam_v}<br/>consensus_aligned.bam\"]:::fg
     S17[\"17 MergeBamAlignment consensus [FG]<br/>picard ${pic_v}<br/>consensus_merged.bam\"]:::fg
     S18[\"18 AddOrReplaceReadGroups [FG]<br/>picard ${pic_v}<br/>{SAMPLE}.consensus.bam FINAL\"]:::fg"
     else
@@ -1088,7 +1669,8 @@ generate_flowchart() {
 
     mmd+="
     S19[\"19 CollectHsMetrics post [BG]<br/>picard ${pic_v}<br/>{S}_post.hs_metrics.txt\"]:::bg
-    S20[\"20 flagstat + idxstats [BG]<br/>samtools ${sam_v}<br/>{S}_final.flagstat.txt / idxstats.txt\"]:::bg"
+    S20[\"20 flagstat + idxstats [BG]<br/>samtools ${sam_v}<br/>{S}_final.flagstat.txt / idxstats.txt\"]:::bg
+    S22[\"22a/b/c metrics on FINAL BAM [BG]<br/>picard ${pic_v} AlignmentSummary + InsertSize<br/>samtools ${sam_v} stats<br/>{S}_final.*\"]:::bg"
 
     [[ "$DO_ERROR_RATE" == true ]] && mmd+="
     S21[\"21 ErrorRateByReadPosition post [BG]<br/>fgbio ${fgb_v}<br/>{S}_post.error_rate_by_read_position.txt\"]:::bg"
@@ -1158,6 +1740,17 @@ generate_flowchart() {
     S19 & S20 -.-> OUT"
     [[ "$DO_ERROR_RATE" == true ]] && mmd+="
     S21 -.-> OUT"
+    local _final_node="S18"
+    [[ "$PIPELINE_MODE" == "dedup" ]] && _final_node="S13D"
+    mmd+="
+    ${_final_node} --> S22
+    S22 -.-> OUT"
+    if [[ "$DO_VCR" == true ]]; then
+        mmd+="
+    S23[\"23 VCR BAM [OPT]<br/>samtools ${sam_v} view -F ${vcr_mask}${vcr_q}<br/>{SAMPLE}.${PIPELINE_MODE}.vcr.bam<br/>+ {S}_vcr flagstat / stats / HsMetrics<br/>keep full BAM: $( [[ "$VCR_ONLY" == true ]] && echo no || echo yes )\"]:::opt
+    S19 & S20 & S22 -.-> S23
+    S23 -.-> OUT"
+    fi
 
     # Build HTML step rows
     local step_rows=""
@@ -1168,7 +1761,7 @@ generate_flowchart() {
     step_rows+="<tr><td>05</td><td>picard ${pic_v} FastqToSam</td><td>shared</td><td><code>unaligned.bam</code></td><td class='fg-cell'>fg</td></tr>"
     step_rows+="<tr><td>06</td><td>fgbio ${fgb_v}<br/>auto: CopyUmiFromReadName (header)<br/>or ExtractUmisFromBam (inline)</td><td>shared</td><td><code>unaligned_umi.bam</code><br/>RX, ZA, ZB tags set</td><td class='fg-cell'>fg</td></tr>"
     step_rows+="<tr><td>07</td><td>picard ${pic_v} SamToFastq</td><td>shared</td><td><code>align_R1/R2.fastq.gz</code></td><td class='fg-cell'>fg</td></tr>"
-    step_rows+="<tr><td>08</td><td>bwa ${bwa_v} + samtools ${sam_v}</td><td>shared</td><td><code>aligned.bam</code></td><td class='fg-cell'>fg</td></tr>"
+    step_rows+="<tr><td>08</td><td>${aln_v} + samtools ${sam_v}</td><td>shared</td><td><code>aligned.bam</code></td><td class='fg-cell'>fg</td></tr>"
     step_rows+="<tr><td>08b</td><td>samtools ${sam_v} stats</td><td>shared</td><td><code>*.samtools_stats.txt</code></td><td class='bg-cell'>bg w/09</td></tr>"
     step_rows+="<tr><td>09</td><td>picard ${pic_v} MergeBamAlignment</td><td>shared</td><td><code>merged.bam</code></td><td class='fg-cell'>fg</td></tr>"
     [[ "$DO_BQSR" == true ]] && \
@@ -1181,7 +1774,7 @@ generate_flowchart() {
         step_rows+="<tr><td>13</td><td>fgbio ${fgb_v} GroupReadsByUmi</td><td>consensus</td><td><code>grouped.bam</code>, <code>*_grouped.family_size_histogram.txt</code></td><td class='fg-cell'>fg</td></tr>"
         step_rows+="<tr><td>14</td><td>fgbio ${fgb_v} CallDuplexConsensusReads</td><td>consensus</td><td><code>consensus_unaligned.bam</code></td><td class='fg-cell'>fg</td></tr>"
         step_rows+="<tr><td>15</td><td>picard ${pic_v} SamToFastq</td><td>consensus</td><td><code>consensus_R1/R2.fastq.gz</code></td><td class='fg-cell'>fg</td></tr>"
-        step_rows+="<tr><td>16</td><td>bwa ${bwa_v} + samtools ${sam_v}</td><td>consensus</td><td><code>consensus_aligned.bam</code></td><td class='fg-cell'>fg</td></tr>"
+        step_rows+="<tr><td>16</td><td>${aln_v} + samtools ${sam_v}</td><td>consensus</td><td><code>consensus_aligned.bam</code></td><td class='fg-cell'>fg</td></tr>"
         step_rows+="<tr><td>17</td><td>picard ${pic_v} MergeBamAlignment</td><td>consensus</td><td><code>consensus_merged.bam</code></td><td class='fg-cell'>fg</td></tr>"
         step_rows+="<tr><td>18</td><td>picard ${pic_v} AddOrReplaceReadGroups</td><td>consensus</td><td><code>{SAMPLE}.consensus.bam</code> FINAL</td><td class='fg-cell'>fg</td></tr>"
     else
@@ -1191,6 +1784,11 @@ generate_flowchart() {
     step_rows+="<tr><td>20</td><td>samtools ${sam_v} flagstat/idxstats</td><td>shared</td><td><code>*_final.flagstat.txt</code>, <code>*_final.idxstats.txt</code></td><td class='bg-cell'>bg</td></tr>"
     [[ "$DO_ERROR_RATE" == true ]] && \
         step_rows+="<tr><td>21</td><td>fgbio ${fgb_v} ErrorRateByReadPosition</td><td>shared (opt)</td><td><code>*_post.error_rate_by_read_position.txt</code></td><td class='bg-cell'>bg</td></tr>"
+    step_rows+="<tr><td>22a</td><td>picard ${pic_v} CollectAlignmentSummaryMetrics</td><td>shared</td><td><code>*_final.alignment_summary_metrics.txt</code></td><td class='bg-cell'>bg</td></tr>"
+    step_rows+="<tr><td>22b</td><td>picard ${pic_v} CollectInsertSizeMetrics</td><td>shared</td><td><code>*_final.insert_size_metrics.txt</code>, <code>*_final.insert_size_histogram.pdf</code></td><td class='bg-cell'>bg</td></tr>"
+    step_rows+="<tr><td>22c</td><td>samtools ${sam_v} stats</td><td>shared</td><td><code>*_final.samtools_stats.txt</code></td><td class='bg-cell'>bg</td></tr>"
+    [[ "$DO_VCR" == true ]] && \
+        step_rows+="<tr><td>23</td><td>samtools ${sam_v} view -F ${vcr_mask}${vcr_q}<br/>(drop=${VCR_DROP}, min MAPQ=${VCR_MIN_MAPQ})<br/>+ flagstat, stats, picard ${pic_v} HsMetrics</td><td>shared (opt)</td><td><code>{SAMPLE}.${PIPELINE_MODE}.vcr.bam</code><br/><code>*_vcr.flagstat.txt</code>, <code>*_vcr.samtools_stats.txt</code>, <code>*_vcr.hs_metrics.txt</code>, <code>*_vcr_filter_mqc.tsv</code></td><td class='opt-cell'>opt fg + bg</td></tr>"
 
     # Write .md
     {
@@ -1204,6 +1802,8 @@ generate_flowchart() {
 | Generated | $(date '+%Y-%m-%dT%H:%M:%S') |
 | Command | \`${_PIPELINE_CMD}\` |
 | Mode | ${mode_label} |
+| Aligner | ${ALIGNER} ${ALIGNER_VERSION} (${ALIGNER_REASON}) |
+| VCR BAM (step 23) | ${DO_VCR} (drop=${VCR_DROP}, min MAPQ=${VCR_MIN_MAPQ}, keep full BAM: $( [[ "$VCR_ONLY" == true ]] && echo no || echo yes )) |
 | BQSR | ${DO_BQSR} |
 | ErrorRateByReadPosition | ${DO_ERROR_RATE} |
 | Background QC | ${DO_BG_QC} |
@@ -1233,7 +1833,7 @@ MDHEADER
         echo "| 05 FastqToSam | picard ${pic_v} | shared | \`unaligned.bam\` | fg |"
         echo "| 06 UMI extraction (auto-detect) | fgbio ${fgb_v} CopyUmiFromReadName OR ExtractUmisFromBam | shared | \`unaligned_umi.bam\` (RX/ZA/ZB set) | fg |"
         echo "| 07 SamToFastq | picard ${pic_v} | shared | \`align_R1/R2.fastq.gz\` | fg |"
-        echo "| 08 bwa mem + sort | bwa ${bwa_v}, samtools ${sam_v} | shared | \`aligned.bam\` | fg |"
+        echo "| 08 ${ALIGNER} mem + sort | ${aln_v}, samtools ${sam_v} | shared | \`aligned.bam\` | fg |"
         echo "| **08b samtools stats** | samtools ${sam_v} | shared | \`*.samtools_stats.txt\` | **bg w/09** |"
         echo "| 09 MergeBamAlignment | picard ${pic_v} | shared | \`merged.bam\` | fg |"
         [[ "$DO_BQSR" == true ]] && \
@@ -1246,7 +1846,7 @@ MDHEADER
             echo "| 13 GroupReadsByUmi | fgbio ${fgb_v} | consensus | \`grouped.bam\`, \`*_grouped.family_size_histogram.txt\` | fg |"
             echo "| 14 CallDuplexConsensusReads | fgbio ${fgb_v} | consensus | \`consensus_unaligned.bam\` | fg |"
             echo "| 15 SamToFastq (consensus) | picard ${pic_v} | consensus | \`consensus_R1/R2.fastq.gz\` | fg |"
-            echo "| 16 bwa mem (consensus) | bwa ${bwa_v}, samtools ${sam_v} | consensus | \`consensus_aligned.bam\` | fg |"
+            echo "| 16 ${ALIGNER} mem (consensus) | ${aln_v}, samtools ${sam_v} | consensus | \`consensus_aligned.bam\` | fg |"
             echo "| 17 MergeBamAlignment (consensus) | picard ${pic_v} | consensus | \`consensus_merged.bam\` | fg |"
             echo "| 18 AddOrReplaceReadGroups | picard ${pic_v} | consensus | \`{SAMPLE}.consensus.bam\` FINAL | fg |"
         else
@@ -1256,6 +1856,9 @@ MDHEADER
         echo "| 20 flagstat + idxstats | samtools ${sam_v} | shared | \`*_final.flagstat.txt\`, \`*_final.idxstats.txt\` | bg |"
         [[ "$DO_ERROR_RATE" == true ]] && \
             echo "| **21 ErrorRateByReadPosition post** | fgbio ${fgb_v} | shared (opt) | \`*_post.error_rate_by_read_position.txt\` | bg |"
+        echo "| 22a-c AlignmentSummary / InsertSize / stats (final) | picard ${pic_v}, samtools ${sam_v} | shared | \`*_final.alignment_summary_metrics.txt\`, \`*_final.insert_size_metrics.txt\`, \`*_final.samtools_stats.txt\` | bg |"
+        [[ "$DO_VCR" == true ]] && \
+            echo "| **23 VCR BAM** | samtools ${sam_v} view -F ${vcr_mask}${vcr_q} (drop=${VCR_DROP}, min MAPQ=${VCR_MIN_MAPQ}) | shared (opt) | \`{SAMPLE}.${PIPELINE_MODE}.vcr.bam\`, \`*_vcr.flagstat.txt\`, \`*_vcr.samtools_stats.txt\`, \`*_vcr.hs_metrics.txt\`, \`*_vcr_filter_mqc.tsv\` | opt fg+bg |"
 
         echo ""
         echo "## MultiQC sections"
@@ -1274,6 +1877,8 @@ MDHEADER
             echo "| Picard MarkDuplicates | \`*_dedup.markdup_metrics.txt\` |"
         echo "| samtools flagstat | \`*_final.flagstat.txt\` |"
         echo "| samtools idxstats | \`*_final.idxstats.txt\` |"
+        [[ "$DO_VCR" == true ]] && \
+            echo "| VCR BAM QC (samtools flagstat / stats, Picard HsMetrics, VCR filter table) | \`*_vcr.flagstat.txt\`, \`*_vcr.samtools_stats.txt\`, \`*_vcr.hs_metrics.txt\`, \`*_vcr_filter_mqc.tsv\` |"
         [[ "$DO_BQSR" == true ]] && \
             echo "| GATK BQSR | \`*_bqsr_recal.table\` |"
         [[ "$DO_ERROR_RATE" == true ]] && \
@@ -1359,9 +1964,11 @@ MDHEADER
     <tr><td colspan="2" style="background:#f0f0f0;font-weight:bold;padding:4px 10px">Optional analyses</td></tr>
     <tr><td>BQSR</td><td>${DO_BQSR}$(  [[ "${DO_BQSR}" == true ]] && printf " (%d VCF(s))" "${#KNOWN_SITES_LIST[@]}" )</td></tr>
     <tr><td>Error rate analysis</td><td>${DO_ERROR_RATE}$(  [[ "${DO_ERROR_RATE}" == true ]] && printf " (%d SNP VCF(s))" "${#SNP_VCF_LIST[@]}" )</td></tr>
+    <tr><td>VCR BAM (step 23)</td><td>${DO_VCR}$(  [[ "${DO_VCR}" == true ]] && printf " (drop=%s, min MAPQ=%s, keep full BAM: %s)" "$VCR_DROP" "$VCR_MIN_MAPQ" "$( [[ "$VCR_ONLY" == true ]] && echo no || echo yes )" )</td></tr>
     <tr><td colspan="2" style="background:#f0f0f0;font-weight:bold;padding:4px 10px">Pipeline parameters</td></tr>
     <tr><td>Min reads (consensus)</td><td>${MIN_READS}</td></tr>
-    <tr><td>bwa -K chunk</td><td>${BWA_CHUNK}</td></tr>
+    <tr><td>Aligner</td><td>${ALIGNER} ${ALIGNER_VERSION} (${ALIGNER_REASON})</td></tr>
+    <tr><td>Aligner -K chunk</td><td>${BWA_CHUNK}</td></tr>
     <tr><td>GROUP_MIN_MAPQ</td><td>${GROUP_MIN_MAPQ}</td></tr>
     <tr><td>GROUP_EDITS</td><td>${GROUP_EDITS}</td></tr>
     <tr><td>CUTADAPT_QUALITY</td><td>${CUTADAPT_QUALITY}</td></tr>
@@ -1372,7 +1979,8 @@ MDHEADER
     <tr><td>Cleanup intermediate</td><td>${DO_INTERMEDIATE_CLEANUP}</td></tr>
     <tr><td>Force re-run</td><td>${FORCE}</td></tr>
     <tr><td colspan="2" style="background:#f0f0f0;font-weight:bold;padding:4px 10px">Module versions</td></tr>
-    <tr><td>BWA</td><td>${MOD_BWA}</td></tr>
+    <tr><td>BWA (classic)</td><td>${MOD_BWA}</td></tr>
+    <tr><td>bwa-mem2 module / binary</td><td>${MOD_BWAMEM2:-auto-detect} / ${BWAMEM2_BIN:-none}</td></tr>
     <tr><td>SAMtools</td><td>${MOD_SAMTOOLS}</td></tr>
     <tr><td>FastQC</td><td>${MOD_FASTQC}</td></tr>
     <tr><td>cutadapt</td><td>${MOD_CUTADAPT}</td></tr>
@@ -1470,7 +2078,7 @@ process_sample() {
     # UMI mode resolved at step 06 and stored here so step 13D can use it
     local _SAMPLE_UMI_MODE="header"   # conservative default before step 06 runs
 
-    step "SAMPLE: ${SAMPLE}  [mode=${PIPELINE_MODE}  bwa=${EFF_THREADS}T  sort=${EFF_SORT}T  consensus=${EFF_CONSENSUS}T]"
+    step "SAMPLE: ${SAMPLE}  [mode=${PIPELINE_MODE}  aligner=${ALIGNER}/${EFF_THREADS}T  sort=${EFF_SORT}T  consensus=${EFF_CONSENSUS}T]"
 
     local MERGED_R1="${TMP}/${SAMPLE}_R1.fastq.gz"
     local MERGED_R2="${TMP}/${SAMPLE}_R2.fastq.gz"
@@ -1746,21 +2354,18 @@ process_sample() {
     fi
 
     # --------------------------------------------------------------------------
-    # STEP 08 -- bwa mem -Y -K + samtools sort
+    # STEP 08 -- <aligner> mem -Y -K + samtools sort   (bwa-mem2 or bwa, v2.0.13)
     # --------------------------------------------------------------------------
-    step "[${SAMPLE}] Step 08 -- bwa mem + samtools sort"
+    step "[${SAMPLE}] Step 08 -- ${ALIGNER} mem + samtools sort"
     if ckpt_done "$SAMPLE" "08_align"; then log "Step 08 already done, skipping"
     else
         ckpt_clear "$SAMPLE" "08_align"
         activate_tools bwa
         local rg="@RG\tID:${SAMPLE}\tSM:${SAMPLE}\tLB:lib_${SAMPLE}\tPL:ILLUMINA\tPU:unit_${SAMPLE}"
-        log "[${SAMPLE}] Aligning (bwa mem -Y -K ${BWA_CHUNK} -t ${EFF_THREADS})..."
-        bwa mem -Y -K "${BWA_CHUNK}" -t "${EFF_THREADS}" -R "${rg}" \
-            "${REFERENCE}" "${ALIGN_R1}" "${ALIGN_R2}" \
-            2> >(grep -Ev "^\[M::" >> "${LOGFILE}") \
-        | samtools sort -@ "${EFF_SORT}" -T "${TMP}/samtools_sort" \
-            -o "${ALIGNED_BAM}" - 2>> "${LOGFILE}" \
-        || die "[${SAMPLE}] bwa mem | samtools sort failed"
+        log "[${SAMPLE}] Aligning (${ALIGNER} ${ALIGNER_VERSION} mem -Y -K ${BWA_CHUNK} -t ${EFF_THREADS})..."
+        align_and_sort "${EFF_THREADS}" "${EFF_SORT}" "${ALIGNED_BAM}" \
+            "${TMP}/samtools_sort" "${ALIGN_R1}" "${ALIGN_R2}" "${rg}" \
+        || die "[${SAMPLE}] ${ALIGNER} mem | samtools sort failed"
         check_output "$ALIGNED_BAM" "aligned BAM"
         ckpt_mark "$SAMPLE" "08_align"
         # Wait for FastQC 07b before removing ALIGN FASTQs
@@ -2252,18 +2857,15 @@ process_sample() {
                 fastqc --quiet --threads 2 --outdir "$QC" "$CONS_R1" "$CONS_R2"
         fi
 
-        step "[${SAMPLE}] Step 16 -- bwa mem (consensus) + samtools sort"
+        step "[${SAMPLE}] Step 16 -- ${ALIGNER} mem (consensus) + samtools sort"
         if ckpt_done "$SAMPLE" "16_align_consensus"; then log "Step 16 already done, skipping"
         else
             ckpt_clear "$SAMPLE" "16_align_consensus"
             activate_tools bwa
-            log "[${SAMPLE}] Aligning consensus (bwa mem -Y -K ${BWA_CHUNK} -t ${EFF_THREADS})..."
-            bwa mem -Y -K "${BWA_CHUNK}" -t "${EFF_THREADS}" \
-                "${REFERENCE}" "${CONS_R1}" "${CONS_R2}" \
-                2> >(grep -Ev "^\[M::" >> "${LOGFILE}") \
-            | samtools sort -@ "${EFF_SORT}" -T "${TMP}/samtools_sort_cons" \
-                -o "${CONS_ALIGNED}" - 2>> "${LOGFILE}" \
-            || die "[${SAMPLE}] bwa mem (consensus) | samtools sort failed"
+            log "[${SAMPLE}] Aligning consensus (${ALIGNER} ${ALIGNER_VERSION} mem -Y -K ${BWA_CHUNK} -t ${EFF_THREADS})..."
+            align_and_sort "${EFF_THREADS}" "${EFF_SORT}" "${CONS_ALIGNED}" \
+                "${TMP}/samtools_sort_cons" "${CONS_R1}" "${CONS_R2}" \
+            || die "[${SAMPLE}] ${ALIGNER} mem (consensus) | samtools sort failed"
             check_output "$CONS_ALIGNED" "consensus aligned BAM"
             ckpt_mark "$SAMPLE" "16_align_consensus"
             # Wait for FastQC 15b before removing consensus FASTQs
@@ -2553,12 +3155,24 @@ process_sample() {
         log "[${SAMPLE}] Steps ${post_label} -- already done"
     fi
 
+    # ==========================================================================
+    # STEP 23 -- optional variant-calling-ready BAM (v2.0.13)
+    # After all QC on the full BAM, so --vcr-only can safely remove it.
+    # ==========================================================================
+    local DELIVERED_BAM="${FINAL_BAM}"
+    if [[ "$DO_VCR" == true ]]; then
+        vcr_step "$SAMPLE" "$FINAL_BAM" "$QC" "$TMP" "$EFF_THREADS"
+        if [[ ! -e "$FINAL_BAM" && -s "${FINAL_BAM%.bam}.vcr.bam" ]]; then
+            DELIVERED_BAM="${FINAL_BAM%.bam}.vcr.bam"
+        fi
+    fi
+
     if [[ "$DO_CLEANUP" == true ]]; then
         log "[${SAMPLE}] Removing entire tmp directory: ${TMP}"
         rm -rf "${TMP}"
     fi
 
-    step "[${SAMPLE}] COMPLETE -- ${FINAL_BAM}"
+    step "[${SAMPLE}] COMPLETE -- ${DELIVERED_BAM}"
 }
 
 # ==============================================================================
@@ -2574,7 +3188,7 @@ generate_multiqc_config() {
 
     # Build a safe single-line run-info string (no newlines, no special YAML chars)
     local _run_info
-    _run_info="mode=${PIPELINE_MODE} bqsr=${DO_BQSR} error_rate=${DO_ERROR_RATE} started=${SCRIPT_START} out=${OUTPUT_DIR}"
+    _run_info="mode=${PIPELINE_MODE} aligner=${ALIGNER}-${ALIGNER_VERSION} bqsr=${DO_BQSR} error_rate=${DO_ERROR_RATE} vcr=${DO_VCR} started=${SCRIPT_START} out=${OUTPUT_DIR}"
 
     # NOTE: stage suffixes (_pre, _aligned, _final) are intentionally NOT listed
     # in extra_fn_clean_exts. Keeping them means MultiQC shows e.g.
@@ -2675,6 +3289,12 @@ main() {
     # all derived flags (BQSR=true, SNP VCF counts) are correctly reported.
     validate_inputs
 
+    # v2.0.13: the module system must work before the aligner can be resolved
+    # (bwa-mem2 module detection, index check). Resolved ONCE here in the parent
+    # shell; every sample subshell inherits ALIGNER / ALIGNER_CMD / ALIGNER_MODULE.
+    init_modules
+    resolve_aligner
+
     log ""
     log "=== CONFIGURATION ==="
     log "  Input dir              : ${INPUT_DIR}"
@@ -2690,20 +3310,24 @@ main() {
     log "  Threads (total)        : ${THREADS}"
     local _eff=$(( THREADS / PARALLEL_SAMPLES ))
     _eff=$(( _eff < 1 ? 1 : _eff ))
-    log "  Threads/sample         : ${_eff}  (bwa=${_eff}, sort=$(( _eff/2 < 10 ? _eff/2 : 10 )), consensus=$(( _eff < 8 ? _eff : 8 )))"
+    log "  Threads/sample         : ${_eff}  (align=${_eff}, sort=$(( _eff/2 < 10 ? _eff/2 : 10 )), consensus=$(( _eff < 8 ? _eff : 8 )))"
     log "  Parallel samples       : ${PARALLEL_SAMPLES}"
     log "  Background QC          : ${DO_BG_QC}"
     log "  Java heap              : ${JAVA_MEM}"
     log "  BQSR                   : ${DO_BQSR}$(  [[ "$DO_BQSR"       == true ]] && printf " (%d VCF(s))" "${#KNOWN_SITES_LIST[@]}" )"
     log "  SNP VCFs (error rate)  : $( [[ "$DO_ERROR_RATE" == true ]] && printf "%d VCF(s)" "${#SNP_VCF_LIST[@]}" || printf "N/A" )"
     log "  Min reads              : ${MIN_READS}"
-    log "  bwa -K                 : ${BWA_CHUNK}"
+    log "  Aligner                : ${ALIGNER} ${ALIGNER_VERSION}  (${ALIGNER_REASON})"
+    log "  Aligner -K chunk       : ${BWA_CHUNK}"
+    log "  GroupReadsByUmi MAPQ   : ${GROUP_MIN_MAPQ}  (consensus mode only; --group-min-mapq)"
+    log "  VCR BAM (step 23)      : ${DO_VCR}$( [[ "$DO_VCR" == true ]] && printf "  (drop=%s, min MAPQ=%s, keep full BAM=%s)" "$VCR_DROP" "$VCR_MIN_MAPQ" "$( [[ "$VCR_ONLY" == true ]] && echo no || echo yes )" )"
     log "  Cleanup tmp (end)      : ${DO_CLEANUP}"
     log "  Cleanup intermediate   : ${DO_INTERMEDIATE_CLEANUP}"
     log "  Force re-run           : ${FORCE}"
     log "  Author                 : ${SCRIPT_AUTHOR}"
     log "  Command                : ${_PIPELINE_CMD}"
     log "  Module BWA             : ${MOD_BWA}"
+    log "  Module bwa-mem2        : ${MOD_BWAMEM2:-[auto-detect / PATH]}   binary: ${BWAMEM2_BIN:-[none]}"
     log "  Module SAMtools        : ${MOD_SAMTOOLS}"
     log "  Module FastQC          : ${MOD_FASTQC}"
     log "  Module cutadapt        : ${MOD_CUTADAPT}"
@@ -2715,7 +3339,6 @@ main() {
     log "====================="
 
     check_ram
-    init_modules
     probe_modules
 
     check_disk_space "$OUTPUT_DIR" 150
@@ -2809,6 +3432,9 @@ main() {
         log "Final BAMs: ${OUTPUT_DIR}/*.consensus.bam"
     else
         log "Final BAMs: ${OUTPUT_DIR}/*.dedup.bam"
+    fi
+    if [[ "$DO_VCR" == true ]]; then
+        log "VCR BAMs  : ${OUTPUT_DIR}/*.${PIPELINE_MODE}.vcr.bam$( [[ "$VCR_ONLY" == true ]] && printf '  (--vcr-only: full BAMs removed where verified)' )"
     fi
     log "MultiQC   : ${OUTPUT_DIR}/qc/multiqc_report.html"
     log "Flowchart : ${OUTPUT_DIR}/pipeline_flowchart.html"
