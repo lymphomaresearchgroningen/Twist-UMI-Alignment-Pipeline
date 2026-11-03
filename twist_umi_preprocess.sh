@@ -1,10 +1,69 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_preprocess.sh                                              v2.0.13
+# twist_umi_preprocess.sh                                              v2.0.14
 #
 # FASTQ (demultiplexed, PE150) -> consensus OR UMI-aware-deduplicated BAM
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
 # AUTHOR:   Nick Veltmaat
+#
+# CHANGES IN v2.0.14:
+#
+#   WHY  (dedup mode, v2.0.2 - v2.0.13)
+#     picard MarkDuplicates compared the UMI (RX) as an EXACT string. The IGV screenshots
+#     of the suspicious MNVs show three situations:
+#       A. same start and end, UMI differs by 1-3 bases (or contains an N)
+#          A sequencing error inside the 5+5 bp UMI makes a copy look like a NEW molecule,
+#          so it is not marked as duplicate. One PCR/sequencing error that sits on all
+#          copies is then counted as several independent molecules -> false MNV/SNV.
+#       B. "other strand" reads are R1 and R2 of ONE pair (same read name), not a duplex
+#          partner. Duplex collapsing can never merge them; overlapping mates simply show
+#          the same molecule twice in a read-based caller (count templates, not records).
+#       C. same UMI but start positions 20-36 bp apart: 5' soft-clip junk, chimeric reads,
+#          mates on other contigs. The duplicate key (unclipped 5' positions) differs, so
+#          NO UMI tolerance can merge these. Handle them at the variant-calling side
+#          (support per molecule with end tolerance, SA / soft-clip / improper-pair flags).
+#     Twist UMIs (DOC-001506): 32 x 32 UMI pairs, minimum Hamming distance 2 inside a set,
+#     so a single error in a UMI is detectable and almost always correctable.
+#
+#   FIX (A): step 13D is UMI-tolerant   --umi-edits N  (default 1; 0 = exact, as v2.0.13)
+#     1. fgbio GroupReadsByUmi --strategy paired --edits N --min-map-q 0
+#        families = same unclipped 5' ends of both reads + UMIs within N edits;
+#        every record gets MI = <family>/A or <family>/B
+#     2. umi_canon.awk: ONE RX per family (the observed UMI closest to all members =
+#        count-weighted medoid; bottom strand written swapped). The UMI as sequenced is
+#        kept in the OX tag.
+#     3. samtools sort, then picard MarkDuplicates exactly as before
+#     Checked on 40,000 simulated molecules with known truth and the Nibbler module
+#     versions (fgbio 2.2.1, picard 2.27.5). Copies of a molecule that survived
+#     de-duplication ("ghosts", % of molecules): v2.0.13 38.3 % -> 12.0 % (normal error
+#     rates); 90.0 % -> 16.4 % (roughly 3x the error rates). Wrongly merged molecules:
+#     about 0.2 %. (--umi-edits 2: 11.7 % / 14.2 % ghosts but 0.6-0.7 % wrong merges.)
+#     The remaining ghosts are almost all class C (5' junk soft-clips): not a UMI problem.
+#
+#   OTHER CHANGES
+#     --umi-edits INT         also sets fgbio --edits in consensus mode (default 1 = unchanged)
+#     --dedup-strands STR     collapse (default, DUPLEX_UMI=true) | keep (DUPLEX_UMI=false)
+#     dedup BAM tags          MI = family (.../A, .../B)   RX = family UMI   OX = UMI as sequenced
+#     dedup BAM content       primary alignments of fully mapped pairs only: secondary + supplementary
+#                             alignments are left out (fgbio default; --include-supplementary makes
+#                             fgbio 2.2.1 crash on chimeric reads), so are templates with an N in the
+#                             UMI and pairs with an unmapped read or mate (a pair with an unmapped
+#                             read has only one aligned end: a deliberate choice, not a crash guard;
+#                             fgbio 2.2.1 would group them). Counts are logged and shown in the
+#                             MultiQC table {SAMPLE}_dedup_umi. Step 23 (--vcr) therefore has
+#                             nothing left to drop except MAPQ. --umi-edits 0 keeps all of them.
+#     MultiQC                 {SAMPLE}_grouped.family_size_histogram (fgbio section) in both modes
+#     capability probe        fgbio options are read from its help text (2.2.1: no --grouping-metrics)
+#     awk self-test           umi_canon.awk is tested with the node's awk before any sample starts
+#     checkpoint 13D_markdup -> 13D_umi_markdup so a v2.0.13 output directory is never taken
+#                             for a UMI-tolerant one. Step 13D then re-runs from the merged BAM of
+#                             step 09; that BAM is deleted by --cleanup-intermediate, so after such a
+#                             run use a new --output-dir (or --force, which redoes everything)
+#     stale-QC guard          whenever step 13D runs, the checkpoints of steps 19, 20, 22a-c and 23 are
+#                             cleared, so post-dedup QC and the VCR BAM are recomputed on the NEW BAM
+#                             instead of silently staying those of the old one
+#     check_ram               dedup estimate includes the fgbio JVM; the advice now names
+#                             --java-mem (Options A/B alone made the automatic heap grow again)
 #
 # CHANGES IN v2.0.13:
 #
@@ -143,9 +202,9 @@
 #     the new name. No extra files; only one renamed file per log stream.
 #
 #   FIX — Cutadapt bare sample name in MultiQC
-#     {SAMPLE}.cutadapt.json  ? MultiQC strips .json ? {SAMPLE}.cutadapt ?
-#     strips .cutadapt ? bare {SAMPLE}. Fix: renamed to
-#     {SAMPLE}_trim.cutadapt.json ? after stripping .cutadapt ? {SAMPLE}_trim.
+#     {SAMPLE}.cutadapt.json  → MultiQC strips .json → {SAMPLE}.cutadapt →
+#     strips .cutadapt → bare {SAMPLE}. Fix: renamed to
+#     {SAMPLE}_trim.cutadapt.json → after stripping .cutadapt → {SAMPLE}_trim.
 #
 #   FIX — Picard bare sample names (AlignmentSummaryMetrics, HsMetrics, etc.)
 #     Root cause: MultiQC reads the SAMPLE column from INSIDE picard metrics
@@ -161,7 +220,7 @@
 #     the metrics file (INPUT=[.../{SAMPLE}_recalibrated.bam]). MultiQC's
 #     picard MarkDuplicates parser extracts this basename as the sample name.
 #     Fix: same use_filename_as_sample_name: true — MultiQC then uses
-#     {SAMPLE}_dedup.markdup_metrics.txt ? {SAMPLE}_dedup. ?
+#     {SAMPLE}_dedup.markdup_metrics.txt → {SAMPLE}_dedup. ✓
 #
 #   EXPLANATION — Samtools bare names (suffix-less in MultiQC samtools section)
 #     samtools stats, flagstat, and idxstats files are correctly named with
@@ -180,7 +239,7 @@
 #     Fix: all QC output files renamed to {SAMPLE}_{stage}.{type}.{ext}
 #     so the type descriptor is always at the end (before the extension).
 #     Example: hs_metrics_pre.txt -> _pre.hs_metrics.txt
-#     After stripping ".hs_metrics" MultiQC shows "105689-001-001_1_pre". ?
+#     After stripping ".hs_metrics" MultiQC shows "105689-001-001_1_pre". ✓
 #     Additional bare-name sources (flagstat, idxstats, markdup, family_size)
 #     also get stage suffixes (_final, _dedup, _grouped).
 #
@@ -251,10 +310,10 @@
 #     and to the HTML flowchart, making runs fully reproducible.
 #
 #   NEW — QC file naming clarified with stage suffixes
-#     alignment_summary_metrics.txt  ? alignment_summary_metrics_pre.txt
-#     insert_size_metrics.txt        ? insert_size_metrics_pre.txt
-#     insert_size_histogram.pdf      ? insert_size_histogram_pre.pdf
-#     samtools_stats.txt             ? samtools_stats_aligned.txt
+#     alignment_summary_metrics.txt  → alignment_summary_metrics_pre.txt
+#     insert_size_metrics.txt        → insert_size_metrics_pre.txt
+#     insert_size_histogram.pdf      → insert_size_histogram_pre.pdf
+#     samtools_stats.txt             → samtools_stats_aligned.txt
 #     (new) alignment_summary_metrics_final.txt  on FINAL_BAM
 #     (new) insert_size_metrics_final.txt        on FINAL_BAM
 #     (new) samtools_stats_final.txt             on FINAL_BAM
@@ -427,6 +486,10 @@
 #   sbatch ... --mode dedup --error-rate \
 #     --known-sites /path/to/Homo_sapiens_assembly38.dbsnp138.vcf.gz
 #
+# QUICK START (v2.0.14: UMI-tolerant duplicate marking is the default in dedup mode):
+#   sbatch ... --mode dedup                       (= --umi-edits 1 --dedup-strands collapse)
+#   exact UMI as in v2.0.13: --umi-edits 0        very noisy run: --umi-edits 2
+#
 # QUICK START (v2.0.13: bwa-mem2 when available + variant-calling-ready BAM only):
 #   sbatch ... --mode dedup --aligner auto --vcr --vcr-only
 #   (keep both BAMs: leave out --vcr-only;  stricter MAPQ: --vcr-min-mapq 20)
@@ -435,7 +498,6 @@
 #   re-run the SAME command with the SAME --output-dir plus --vcr [--vcr-only];
 #   every finished step is skipped (checkpoints) and only step 23 runs.
 # ==============================================================================
-#SBATCH --partition=cpu_r6515
 #SBATCH --job-name=twist_umi_preprocess
 #SBATCH --cpus-per-task=60
 #SBATCH --mem=450G
@@ -447,7 +509,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.13"
+readonly SCRIPT_VERSION="2.0.14"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
@@ -480,7 +542,10 @@ ERROR_RATE_PRE_UMI=45
 ERROR_RATE_POST_UMI=30
 MIN_BASE_QUALITY=30
 GROUP_MIN_MAPQ=10
-GROUP_EDITS=1
+GROUP_EDITS=1             # --umi-edits: UMI mismatches tolerated (both modes); dedup mode: 0 = exact UMI (v2.0.13)
+DEDUP_STRANDS="collapse"  # --dedup-strands: collapse | keep   (dedup mode)
+UMI_CANON_AWK=""          # written by write_umi_canon_awk() into {output-dir}/tmp
+FG_HAS_GROUPING_METRICS=false       # set by probe_fgbio_features() from the fgbio help text
 CUTADAPT_MIN_LENGTH=36
 CUTADAPT_QUALITY=20
 
@@ -631,8 +696,10 @@ MODE
   --mode STR    Processing mode: consensus | dedup  [default: consensus]
                   consensus: fgbio duplex consensus calling (steps 01-18)
                              Final BAM: {SAMPLE}.consensus.bam
-                  dedup:     picard MarkDuplicates UMI-aware (BARCODE_TAG=RX,
-                             DUPLEX_UMI=true, REMOVE_DUPLICATES=true)
+                  dedup:     UMI-tolerant duplicate marking (v2.0.14): fgbio
+                             GroupReadsByUmi (paired, --umi-edits), one UMI per family,
+                             then picard MarkDuplicates (BARCODE_TAG=RX, DUPLEX_UMI,
+                             REMOVE_DUPLICATES=true)
                              Final BAM: {SAMPLE}.dedup.bam
 
 OPTIONAL
@@ -656,6 +723,21 @@ OPTIONAL
   --bwa-chunk   INT   bwa / bwa-mem2 -K chunk size  [default: ${BWA_CHUNK}]
   --group-min-mapq INT  fgbio GroupReadsByUmi --min-map-q (consensus mode)
                         [default: ${GROUP_MIN_MAPQ}]
+  --umi-edits INT     UMI mismatches allowed when reads are grouped into one molecule
+                      (fgbio GroupReadsByUmi --edits, summed over both UMI halves)
+                      [default: ${GROUP_EDITS}]
+                        dedup:     reads are grouped, every family gets ONE UMI, then
+                                   picard MarkDuplicates runs.  0 = exact UMI (v2.0.13)
+                                   With N > 0 the BAM keeps primary alignments of fully mapped
+                                   pairs only (N-in-UMI pairs, pairs with an unmapped read or
+                                   mate and secondary/supplementary records are left out; the
+                                   counts are logged and in the MultiQC table)
+                        consensus: fgbio GroupReadsByUmi --edits
+  --dedup-strands STR dedup mode: collapse | keep  [default: ${DEDUP_STRANDS}]
+                        collapse: top- and bottom-strand copies of one molecule count
+                                  as ONE (picard DUPLEX_UMI=true, as in v2.0.13)
+                        keep:     one pair per strand is kept (DUPLEX_UMI=false); the MI
+                                  tag (.../A, .../B) then shows duplex support
   --cleanup           Remove per-sample tmp directory on success
   --cleanup-intermediate  Remove large intermediates as soon as safe
   --force             Ignore checkpoints; re-run all steps
@@ -731,6 +813,8 @@ parse_args() {
             --min-reads)             MIN_READS="$2";              shift 2 ;;
             --bwa-chunk)             BWA_CHUNK="$2";              shift 2 ;;
             --group-min-mapq)        GROUP_MIN_MAPQ="$2";         shift 2 ;;
+            --umi-edits)             GROUP_EDITS="$2";            shift 2 ;;
+            --dedup-strands)         DEDUP_STRANDS="$2";          shift 2 ;;
             --aligner)               ALIGNER="$2";                shift 2 ;;
             --mod-bwamem2)           MOD_BWAMEM2="$2";            shift 2 ;;
             --bwamem2-bin)           BWAMEM2_BIN="$2";            shift 2 ;;
@@ -809,14 +893,16 @@ check_ram() {
     # JVM: heap + ~50% GC/metaspace overhead
     local java_gb=$(( heap_gb + heap_gb / 2 ))
 
-    local per_sample_est
+    local per_sample_est ovh_gb
     if [[ "$PIPELINE_MODE" == "consensus" ]]; then
         # Two bwa passes + fgbio consensus; overlap possible with --bg-qc
-        per_sample_est=$(( bwa_gb + java_gb + 6 ))
+        ovh_gb=6
     else
-        # One bwa + picard MarkDuplicates
-        per_sample_est=$(( bwa_gb + java_gb + 3 ))
+        # One bwa + picard MarkDuplicates; v2.0.14: UMI-tolerant step 13D also runs an
+        # fgbio JVM and samtools sort buffers (not with --umi-edits 0)
+        if (( GROUP_EDITS > 0 )); then ovh_gb=8; else ovh_gb=3; fi
     fi
+    per_sample_est=$(( bwa_gb + java_gb + ovh_gb ))
     local total_est=$(( per_sample_est * PARALLEL_SAMPLES ))
 
     local avail_gb=0
@@ -842,6 +928,10 @@ check_ram() {
             warn "  Risk: pipeline may stall, get OOM-killed, or swap heavily."
             warn "  Option A: reduce --parallel-samples to ${safe_n}"
             warn "  Option B: re-submit with --mem=${rec_mem}G"
+            local heap_cap=$(( ( avail_gb * 85 / 100 / PARALLEL_SAMPLES - bwa_gb - ovh_gb ) * 2 / 3 ))
+            (( heap_cap < 4 )) && heap_cap=4
+            warn "  Option C (usually the effective one): keep the job as it is and add --java-mem ${heap_cap}g"
+            warn "    (without --java-mem the heap is derived from --mem / --parallel-samples, so A and B alone make it grow again)"
         elif (( total_est * 100 / avail_gb > 80 )); then
             warn "RAM utilisation >80%: ~${total_est} GB estimated / ${avail_gb} GB available."
             warn "  If jobs are killed, try --parallel-samples $(( PARALLEL_SAMPLES - 1 )) or request more --mem."
@@ -897,6 +987,13 @@ validate_inputs() {
         || die "--vcr-min-mapq must be a non-negative integer (got: '${VCR_MIN_MAPQ}')"
     [[ "$GROUP_MIN_MAPQ" =~ ^[0-9]+$ ]] \
         || die "--group-min-mapq must be a non-negative integer (got: '${GROUP_MIN_MAPQ}')"
+    [[ "$GROUP_EDITS" =~ ^[0-9]+$ ]] && (( GROUP_EDITS <= 5 )) \
+        || die "--umi-edits must be an integer from 0 to 5 (got: '${GROUP_EDITS}')"
+    [[ "$DEDUP_STRANDS" == "collapse" || "$DEDUP_STRANDS" == "keep" ]] \
+        || die "--dedup-strands must be 'collapse' or 'keep' (got: '${DEDUP_STRANDS}')"
+    if (( GROUP_EDITS > 2 )); then
+        warn "--umi-edits ${GROUP_EDITS}: more than 2 mismatches in a 5+5 bp UMI pair starts to merge different molecules (see the v2.0.14 notes); 1 is the recommended value."
+    fi
 
     for vcf in "${KNOWN_SITES_LIST[@]+"${KNOWN_SITES_LIST[@]}"}"; do
         [[ -f "$vcf" ]] || die "--known-sites VCF not found: ${vcf}"
@@ -979,6 +1076,7 @@ activate_tools() {
             cutadapt) module load "$MOD_CUTADAPT"                 ;;
             picard)   module load "$MOD_PICARD"   "$MOD_SAMTOOLS" ;;
             fgbio)    module load "$MOD_FGBIO"                    ;;
+            fgbio_samtools) module load "$MOD_FGBIO" "$MOD_SAMTOOLS" ;;   # v2.0.14: step 13D pipe
             gatk)     module load "$MOD_GATK"     "$MOD_SAMTOOLS" ;;
             samtools) module load "$MOD_SAMTOOLS"                  ;;
             multiqc)  module load "$MOD_MULTIQC"                  ;;
@@ -1002,7 +1100,7 @@ load_r_module() {
 probe_modules() {
     log "Probing module groups..."
     local failed=0
-    for toolset in bwa fastqc cutadapt picard fgbio gatk multiqc; do
+    for toolset in bwa fastqc cutadapt picard fgbio fgbio_samtools gatk multiqc; do
         _LAST_TOOLSET=""
         if activate_tools "$toolset"; then log "  [OK] ${toolset}"
         else warn "  [FAIL] ${toolset}"; (( failed++ )) || true; fi
@@ -1019,6 +1117,14 @@ probe_modules() {
         || { error "  [FAIL] aligner '${ALIGNER_CMD}' not found after loading its module(s)"; (( failed++ )) || true; }
     command -v samtools >/dev/null 2>&1 \
         || { error "  [FAIL] samtools not found after loading ${MOD_SAMTOOLS}"; (( failed++ )) || true; }
+    # v2.0.14: step 13D pipes fgbio into samtools, so both must be on PATH together
+    _LAST_TOOLSET=""; activate_tools fgbio_samtools
+    if command -v fgbio >/dev/null 2>&1 && command -v samtools >/dev/null 2>&1; then
+        log "  [OK] fgbio + samtools together (step 13D pipe)"
+    else
+        error "  [FAIL] fgbio and samtools are not both on PATH after loading ${MOD_FGBIO} + ${MOD_SAMTOOLS}"
+        (( failed++ )) || true
+    fi
     { module purge 2>/dev/null || true; } >> "${LOGFILE:-/dev/null}" 2>&1
     set -euo pipefail; _LAST_TOOLSET=""
     [[ $failed -gt 0 ]] && die "${failed} module group(s) failed."
@@ -1222,6 +1328,377 @@ align_and_sort() {
     return "${rc}"
 }
 
+# ==============================================================================
+# STEP 13D -- UMI-TOLERANT DUPLICATE MARKING  (dedup mode)             [v2.0.14]
+#
+#   dedup_step SAMPLE IN_BAM OUT_BAM QC_DIR TMP_DIR THREADS SORT_THREADS UMI_MODE
+#
+#   Problem (v2.0.2 - v2.0.13): picard MarkDuplicates compares the UMI (RX) as an
+#   EXACT string. One sequencing error in the 5+5 bp UMI (or an N) made a copy of a
+#   molecule look like a new molecule, so it was not marked as duplicate and a PCR or
+#   sequencing error present in all copies was counted as several independent
+#   supporting molecules (-> false MNV / SNV calls).
+#
+#   Chain (--umi-edits N, default 1; N = 0 skips 1-3 = exact v2.0.13 behaviour):
+#     0. samtools view -F 12: leave out every read whose own flag or whose mate's flag says
+#        "unmapped" (half-mapped pairs; fully unmapped pairs would be dropped by fgbio anyway).
+#        This is a POLICY, not a crash guard: fgbio 2.2.1 groups half-mapped pairs without
+#        problems when the tags are those picard MergeBamAlignment writes (tested, also with
+#        --min-map-q 10). A half-mapped pair has only ONE aligned end, so there is no template
+#        end to key a duplicate set on or to check for end collisions later; the dedup BAM
+#        should hold fully paired evidence only. The filter also keeps step 13D independent of
+#        how a tool wrote MQ/MC on such pairs (fgbio aborts when the unmapped read of a
+#        half-mapped pair has no MQ tag: reproduced with a hand-made BAM, not with picard output).
+#        The number of records left out is logged. --umi-edits 0 keeps them (v2.0.13 behaviour).
+#     1. fgbio GroupReadsByUmi --strategy paired --edits N --min-map-q 0
+#        Templates with the same unclipped 5' ends of both reads and UMIs within N
+#        edits form one family; every record gets MI = <family>/A or <family>/B.
+#        fgbio drops templates with an N in the UMI and (its default) secondary +
+#        supplementary alignments, so the dedup BAM holds PRIMARY alignments of
+#        fully mapped pairs only (step 23 --vcr-drop both would remove sec/supp anyway).
+#        Do NOT add --include-supplementary: fgbio 2.2.1 then crashes on chimeric reads
+#        ("... did not have a primary R1 record").
+#     2. umi_canon.awk: all records of a family get the SAME RX = the observed UMI
+#        that is closest to all other members (count-weighted medoid; the B strand is
+#        written swapped). The UMI as sequenced is kept in the OX tag.
+#     3. samtools sort (coordinate order, needed by MarkDuplicates)
+#     4. picard MarkDuplicates BARCODE_TAG=RX DUPLEX_UMI=<--dedup-strands>
+#        REMOVE_DUPLICATES=true  (unchanged apart from DUPLEX_UMI, see below)
+#
+#   Steps 0-3 run as ONE pipe (no BAM on disk between them) and write to *.partial.bam;
+#   the exit code of every stage is checked, so a crash in the middle can never leave
+#   a truncated BAM that looks valid.
+#
+#   --dedup-strands collapse  -> DUPLEX_UMI=true : top- and bottom-strand copies of one
+#                                molecule are ONE duplicate set (v2.0.13 behaviour)
+#                  keep       -> DUPLEX_UMI=false: one pair per strand survives; the
+#                                MI tag (.../A, .../B) then shows duplex support
+#   QC files : {SAMPLE}_grouped.family_size_histogram.txt  (MultiQC fgbio section)
+#              {SAMPLE}_grouped.grouping_metrics.txt       (only if the loaded fgbio has -g; not in 2.2.1)
+#              {SAMPLE}_dedup.markdup_metrics.txt          (MultiQC picard section)
+#              {SAMPLE}_dedup_umi_mqc.tsv                  (MultiQC table, sample = {SAMPLE}_dedup)
+#   Checkpoint: 13D_umi_markdup (renamed from 13D_markdup on purpose: a v2.0.13 output
+#               directory must NOT be taken for a UMI-tolerant one when re-run).
+# ==============================================================================
+write_umi_canon_awk() {
+    UMI_CANON_AWK="${OUTPUT_DIR}/tmp/umi_canon.awk"
+    cat > "${UMI_CANON_AWK}" <<'UMI_CANON_AWK_EOF'
+# umi_canon.awk -- rewrite RX to the family-canonical UMI after fgbio GroupReadsByUmi --strategy paired.
+#
+# Input : SAM text (header + records) of the GroupReadsByUmi output (template-coordinate order, MI tag on every
+#         record, MI = "<n>/A" or "<n>/B"; A = R1 on + strand, B = R1 on - strand; both strands of one duplex molecule
+#         share <n>).  Records of one molecule (same <n>) are adjacent in this order.
+# Output: the same records; RX of every record of a molecule is replaced by the most frequent UMI of that molecule,
+#         expressed in the molecule's own strand orientation (B-strand records get the two halves swapped, which is
+#         exactly what picard DUPLEX_UMI normalises).  The UMI as sequenced is kept in OX when RX changed.
+#         Ties are broken by the lexicographically smallest UMI so that the result is deterministic.
+# Stats : written to the file given with -v stats=FILE (key<TAB>value lines).
+function swap(u,   p) { p = index(u, "-"); if (p == 0) return u; return substr(u, p + 1) "-" substr(u, 1, p - 1) }
+function ham(a, b,   i, n, d) {
+    n = length(a); if (length(b) > n) n = length(b); d = 0
+    for (i = 1; i <= n; i++) if (substr(a, i, 1) != substr(b, i, 1)) d++
+    return d
+}
+# canonical UMI of the buffered molecule = the observed UMI with the smallest count-weighted Hamming distance to all
+# members (medoid).  Ties: higher own count, then lexicographically smallest.  Always an UMI that was really observed.
+function pick_canonical(   i, u, nd, j, k, s, bests, best, bestc) {
+    delete dcnt; nd = 0
+    for (i = 1; i <= nbuf; i++) {
+        if (b_rx[i] == "") continue
+        u = b_isB[i] ? swap(b_rx[i]) : b_rx[i]
+        if (!(u in dcnt)) { dlist[++nd] = u; dcnt[u] = 0 }
+        dcnt[u]++
+    }
+    best = ""; bests = -1; bestc = -1
+    if (nd <= 200) {
+        for (j = 1; j <= nd; j++) {
+            s = 0
+            for (k = 1; k <= nd; k++) if (k != j) s += dcnt[dlist[k]] * ham(dlist[j], dlist[k])
+            if (best == "" || s < bests || (s == bests && (dcnt[dlist[j]] > bestc || (dcnt[dlist[j]] == bestc && dlist[j] < best)))) {
+                best = dlist[j]; bests = s; bestc = dcnt[dlist[j]]
+            }
+        }
+    } else {                              # pathological huge family: most frequent string
+        for (j = 1; j <= nd; j++)
+            if (best == "" || dcnt[dlist[j]] > bestc || (dcnt[dlist[j]] == bestc && dlist[j] < best)) { best = dlist[j]; bestc = dcnt[dlist[j]] }
+    }
+    return best
+}
+function flush(   i, best, newrx) {
+    if (nbuf == 0) return
+    best = pick_canonical()
+    nfam++
+    for (i = 1; i <= nbuf; i++) {
+        if (b_rx[i] != "" && best != "") {
+            newrx = b_isB[i] ? swap(best) : best
+            if (newrx != b_rx[i]) {
+                n_changed++
+                print b_pre[i] "RX:Z:" newrx b_post[i] "\tOX:Z:" b_rx[i]
+            } else {
+                print b_raw[i]
+            }
+        } else {
+            print b_raw[i]
+        }
+    }
+    n_rec += nbuf
+    nbuf = 0
+}
+BEGIN { FS = "\t"; OFS = "\t"; nbuf = 0; curbase = "\001"; nfam = 0; n_changed = 0; n_rec = 0; n_nomi = 0 }
+/^@/ { print; next }
+{
+    mi = ""; rxi = 0
+    for (i = 12; i <= NF; i++) {
+        t = substr($i, 1, 5)
+        if (t == "MI:Z:") mi = substr($i, 6)
+        else if (t == "RX:Z:") rxi = i
+    }
+    if (mi == "") {                      # no molecule id: pass through untouched
+        flush(); curbase = "\001"; print; n_nomi++; next
+    }
+    base = mi; isB = 0
+    if (substr(mi, length(mi) - 1) == "/B") isB = 1
+    sub(/\/[AB]$/, "", base)
+    if (base != curbase) { flush(); curbase = base }
+    nbuf++
+    b_raw[nbuf] = $0; b_isB[nbuf] = isB
+    if (rxi > 0) {
+        b_rx[nbuf] = substr($rxi, 6)
+        pre = ""; for (i = 1; i < rxi; i++) pre = pre $i "\t"
+        post = ""; for (i = rxi + 1; i <= NF; i++) post = post "\t" $i
+        b_pre[nbuf] = pre; b_post[nbuf] = post
+    } else {
+        b_rx[nbuf] = ""; b_pre[nbuf] = ""; b_post[nbuf] = ""
+    }
+}
+END {
+    flush()
+    if (stats != "") {
+        printf "records\t%d\nmolecules\t%d\nrx_rewritten\t%d\nno_mi\t%d\n", n_rec, nfam, n_changed, n_nomi > stats
+        close(stats)
+    }
+}
+UMI_CANON_AWK_EOF
+    [[ -s "${UMI_CANON_AWK}" ]] || die "Could not write ${UMI_CANON_AWK}"
+}
+
+# Self-test of the awk program with the awk that is installed on THIS node (mawk, gawk,
+# busybox ... differ in corner cases). 4 records of one duplex molecule: three with the
+# majority UMI, one with a single sequencing error, plus the bottom-strand copy.
+umi_canon_selftest() {
+    local sam out stats
+    stats="${OUTPUT_DIR}/tmp/umi_canon_selftest.stats"
+    # one SAM line from its fields, tab-separated (IFS is local, "$*" joins with its first character)
+    _selftest_row() { local IFS=$'\t'; printf '%s\n' "$*"; }
+    sam="$(
+        _selftest_row '@HD' 'VN:1.6' 'SO:unsorted' 'GO:query' 'SS:template-coordinate'
+        _selftest_row a 99 chr1 100 60 5M = 200 105 ACGTA IIIII 'MI:Z:7/A' 'RX:Z:AACGT-CCGTA'
+        _selftest_row b 99 chr1 100 60 5M = 200 105 ACGTA IIIII 'MI:Z:7/A' 'RX:Z:AACGT-CCGTA'
+        _selftest_row c 99 chr1 100 60 5M = 200 105 ACGTA IIIII 'MI:Z:7/A' 'RX:Z:AACGA-CCGTA'
+        _selftest_row d 83 chr1 100 60 5M = 200 105 ACGTA IIIII 'MI:Z:7/B' 'RX:Z:CCGTA-AACGT'
+        _selftest_row e 99 chr1 500 60 5M = 600 105 ACGTA IIIII 'MI:Z:8/A' 'RX:Z:TTGCA-GGATC'
+    )"
+    out="$(printf '%s\n' "$sam" | awk -v stats="${stats}" -f "${UMI_CANON_AWK}")" \
+        || die "umi_canon.awk self-test: awk failed ($(command -v awk))"
+    # expected: record c rewritten to the majority UMI and OX keeps the original; d (bottom
+    # strand, swapped) and e (other molecule) untouched; 2 molecules, 1 record rewritten
+    [[ "$out" == *$'c\t99\tchr1\t100\t60\t5M\t=\t200\t105\tACGTA\tIIIII\tMI:Z:7/A\tRX:Z:AACGT-CCGTA\tOX:Z:AACGA-CCGTA'* ]] \
+        || die "umi_canon.awk self-test failed (majority UMI not applied); awk = $(command -v awk)"
+    [[ "$out" == *$'d\t83\tchr1\t100\t60\t5M\t=\t200\t105\tACGTA\tIIIII\tMI:Z:7/B\tRX:Z:CCGTA-AACGT'* ]] \
+        || die "umi_canon.awk self-test failed (bottom-strand orientation); awk = $(command -v awk)"
+    [[ "$(grep -c 'OX:Z:' <<< "$out" || true)" == "1" ]] \
+        || die "umi_canon.awk self-test failed (OX count); awk = $(command -v awk)"
+    [[ "$(awk -F'\t' '$1=="molecules"{print $2}' "${stats}")" == "2" && \
+       "$(awk -F'\t' '$1=="rx_rewritten"{print $2}' "${stats}")" == "1" ]] \
+        || die "umi_canon.awk self-test failed (stats file); awk = $(command -v awk)"
+    rm -f "${stats}"
+    log "umi_canon.awk self-test passed (awk: $(command -v awk))"
+}
+
+# fgbio 2.2.1 (Nibbler) has no --grouping-metrics; newer versions do. Look at the help text of the
+# fgbio that is actually loaded instead of guessing from the version string. Runs once in the
+# parent shell (the flags are inherited by the per-sample subshells).
+probe_fgbio_features() {
+    local h
+    _LAST_TOOLSET=""; activate_tools fgbio_samtools
+    h="$(fgbio GroupReadsByUmi --help 2>&1 || true)"
+    if [[ "$h" != *"GroupReadsByUmi"* || "$h" != *"--strategy"* ]]; then
+        die "fgbio GroupReadsByUmi could not be started (module ${MOD_FGBIO}). Use --umi-edits 0 to skip it (exact-UMI duplicate marking)."
+    fi
+    FG_HAS_GROUPING_METRICS=false
+    if [[ "$h" == *"--grouping-metrics"* ]]; then FG_HAS_GROUPING_METRICS=true; fi
+    log "fgbio GroupReadsByUmi options: grouping-metrics=${FG_HAS_GROUPING_METRICS}"
+    { module purge 2>/dev/null || true; } >> "${LOGFILE:-/dev/null}" 2>&1
+    set -euo pipefail; _LAST_TOOLSET=""
+}
+
+# Steps 1-3 of the chain (see header). One pipe; every stage's exit code is checked.
+#   dedup_umi_group IN_BAM OUT_BAM SAMPLE QC TMP THREADS SORT_THREADS
+dedup_umi_group() {
+    local in_bam="$1" out_bam="$2" sample="$3" qc="$4" tmp="$5" threads="$6" sort_threads="$7"
+    local partial="${out_bam%.bam}.partial.bam"
+    local stats="${tmp}/${sample}_umi_canon.stats"
+    local vthreads=$(( threads < 4 ? threads : 4 ))      # BAM -> SAM text for one awk process: 4 decompression threads are plenty
+    local -a fg_extra=() ps=()
+    if [[ "$FG_HAS_GROUPING_METRICS" == true ]]; then
+        fg_extra+=(--grouping-metrics="${qc}/${sample}_grouped.grouping_metrics.txt")
+    fi
+    rm -f "${partial}" "${out_bam}" "${stats}"
+    log "  -> mapped pairs only | fgbio GroupReadsByUmi (paired, edits ${GROUP_EDITS}, min-map-q 0) | RX canonicalisation | samtools sort"
+    # No 'set -e' surprises: the pipeline sits in an 'if', PIPESTATUS is read in the else branch.
+    if samtools view -b -u -F 12 -@ "${vthreads}" "${in_bam}" 2>> "${LOGFILE}" \
+       | fgbio --tmp-dir="${tmp}" --compression=1 --log-level=Warning \
+            GroupReadsByUmi --strategy=paired --edits="${GROUP_EDITS}" --min-map-q=0 \
+            --raw-tag=RX "${fg_extra[@]+"${fg_extra[@]}"}" \
+            --family-size-histogram="${qc}/${sample}_grouped.family_size_histogram.txt" \
+            --input=/dev/stdin --output=/dev/stdout 2>> "${LOGFILE}" \
+       | samtools view -h -@ "${vthreads}" - 2>> "${LOGFILE}" \
+       | awk -v stats="${stats}" -f "${UMI_CANON_AWK}" 2>> "${LOGFILE}" \
+       | samtools sort -@ "${sort_threads}" -T "${tmp}/${sample}_umi_sort" -o "${partial}" - 2>> "${LOGFILE}"
+    then
+        ps=(0 0 0 0 0)
+    else
+        ps=("${PIPESTATUS[@]}")
+    fi
+    local codes="" c bad=false
+    for c in "${ps[@]}"; do codes+="${c} "; [[ "$c" != "0" ]] && bad=true; done
+    if [[ "$bad" == true ]]; then
+        error "  GroupReadsByUmi pipeline failed (exit codes filter/fgbio/view/awk/sort: ${codes}) -- see log: ${LOGFILE}"
+        rm -f "${partial}"; return 1
+    fi
+    if ! samtools quickcheck -v "${partial}" >> "${LOGFILE}" 2>&1 || [[ ! -s "${stats}" ]]; then
+        error "  GroupReadsByUmi pipeline produced a truncated BAM or no statistics -- see log: ${LOGFILE}"
+        rm -f "${partial}"; return 1
+    fi
+    mv "${partial}" "${out_bam}"
+    return 0
+}
+
+# Log + MultiQC table (non-fatal). Reads: awk statistics, picard metrics, flagstat of the input BAM.
+#   dedup_umi_summary SAMPLE IN_BAM QC TMP THREADS
+dedup_umi_summary() {
+    local sample="$1" in_bam="$2" qc="$3" tmp="$4" threads="$5"
+    local stats="${tmp}/${sample}_umi_canon.stats" metrics="${qc}/${sample}_dedup.markdup_metrics.txt"
+    local fs="${tmp}/${sample}_13D_input.flagstat.tmp"
+    local n_in="NA" n_sp="NA" n_grp="NA" n_fam="NA" n_rx="NA" n_oth="NA" pct_rx="NA"
+    local ex="NA" dup="NA" pdup="NA" uniq="NA" n_sec n_sup
+    [[ -s "$stats" ]] || { warn "[${sample}] UMI summary skipped: no statistics file (non-fatal)"; return 0; }
+    n_grp="$(awk -F'\t' '$1=="records"{print $2}'      "$stats" 2>/dev/null || true)"; n_grp="${n_grp:-NA}"
+    n_fam="$(awk -F'\t' '$1=="molecules"{print $2}'    "$stats" 2>/dev/null || true)"; n_fam="${n_fam:-NA}"
+    n_rx="$(awk -F'\t' '$1=="rx_rewritten"{print $2}'  "$stats" 2>/dev/null || true)"; n_rx="${n_rx:-NA}"
+    # one flagstat pass gives total + secondary + supplementary (needed to explain what fgbio left out)
+    if samtools flagstat -@ "$(( threads < 4 ? threads : 4 ))" "${in_bam}" > "$fs" 2>> "${LOGFILE}" && [[ -s "$fs" ]]; then
+        n_in="$(_fs_total "$fs")";  n_in="${n_in:-NA}"
+        n_sec="$(_fs_secondary "$fs")"; n_sup="$(_fs_supplementary "$fs")"
+        if [[ "${n_sec:-x}" =~ ^[0-9]+$ && "${n_sup:-x}" =~ ^[0-9]+$ ]]; then n_sp=$(( n_sec + n_sup )); fi
+    fi
+    rm -f "$fs"
+    if [[ "$n_in" =~ ^[0-9]+$ && "$n_sp" =~ ^[0-9]+$ && "$n_grp" =~ ^[0-9]+$ ]]; then
+        n_oth=$(( n_in - n_sp - n_grp )); (( n_oth < 0 )) && n_oth=0
+    fi
+    if [[ "$n_rx" =~ ^[0-9]+$ && "$n_grp" =~ ^[0-9]+$ && "$n_grp" -gt 0 ]]; then
+        pct_rx="$(awk -v a="$n_rx" -v b="$n_grp" 'BEGIN{printf "%.2f", 100*a/b}')"
+    fi
+    if [[ -s "$metrics" ]]; then
+        local row
+        row="$(awk -F'\t' '/^LIBRARY/{for(i=1;i<=NF;i++)h[$i]=i; if ((getline) > 0) print $h["READ_PAIRS_EXAMINED"] "\t" $h["READ_PAIR_DUPLICATES"] "\t" $h["PERCENT_DUPLICATION"]; exit}' "$metrics" 2>/dev/null || true)"
+        if [[ -n "$row" ]]; then
+            IFS=$'\t' read -r ex dup pdup <<< "$row" || true
+            if [[ "$ex" =~ ^[0-9]+$ && "$dup" =~ ^[0-9]+$ ]]; then uniq=$(( ex - dup )); fi
+            if [[ "$pdup" =~ ^[0-9.]+$ ]]; then pdup="$(awk -v p="$pdup" 'BEGIN{printf "%.2f", 100*p}')"; else pdup="NA"; fi
+        fi
+    fi
+    log "  [${sample}] UMI-tolerant duplicate marking  (edits <= ${GROUP_EDITS}, strands = ${DEDUP_STRANDS})"
+    log "      records into step 13D                : ${n_in}"
+    log "      secondary + supplementary, left out  : ${n_sp}   (fgbio default; the dedup BAM holds primary alignments only)"
+    log "      dropped (N in UMI, unmapped/half-mapped): ${n_oth}"
+    log "      records grouped                      : ${n_grp}"
+    log "      UMI families (molecules)             : ${n_fam}"
+    log "      records whose RX was rewritten       : ${n_rx}  (${pct_rx} %; OX keeps the UMI as sequenced)"
+    log "      picard read pairs examined           : ${ex}"
+    log "      picard read-pair duplicates removed  : ${dup}   (${pdup} %)"
+    log "      unique read pairs in the dedup BAM   : ${uniq}"
+    {
+        printf '# id: "dedup_umi"\n'
+        printf '# section_name: "UMI-tolerant duplicate marking (step 13D)"\n'
+        printf '# description: "fgbio GroupReadsByUmi (paired, --umi-edits %s) + one UMI per family + picard MarkDuplicates (--dedup-strands %s). Left out = secondary + supplementary alignments. Dropped = templates with an N in the UMI, or with an unmapped read or mate. Sample name = {SAMPLE}_dedup."\n' "$GROUP_EDITS" "$DEDUP_STRANDS"
+        printf '# plot_type: "table"\n'
+        printf 'Sample\tInput_records\tSecondary_supplementary_left_out\tDropped_N_UMI_or_unmapped\tUMI_families\tRX_rewritten\tRX_rewritten_pct\tPairs_examined\tPair_duplicates\tUnique_pairs\tPercent_duplication\n'
+        printf '%s_dedup\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$sample" "$n_in" "$n_sp" "$n_oth" "$n_fam" "$n_rx" "$pct_rx" "$ex" "$dup" "$uniq" "$pdup"
+    } > "${qc}/${sample}_dedup_umi_mqc.tsv" || warn "[${sample}] could not write ${qc}/${sample}_dedup_umi_mqc.tsv (non-fatal)"
+    return 0
+}
+
+dedup_step() {
+    local sample="$1" in_bam="$2" out_bam="$3" qc="$4" tmp="$5" threads="$6" sort_threads="$7" umi_mode="$8"
+    local mark_in="$in_bam" canon_bam=""
+    local dup_flag=true; [[ "$DEDUP_STRANDS" == "keep" ]] && dup_flag=false
+    [[ -s "$in_bam" ]] \
+        || die "[${sample}] Step 13D: input BAM not found (${in_bam}). Was it removed by --cleanup-intermediate of an earlier run? Re-run with --force."
+    rm -f "${out_bam}" "${tmp}/${sample}_markdup.bai"
+
+    if (( GROUP_EDITS > 0 )); then
+        canon_bam="${tmp}/${sample}_umi_canon.bam"
+        activate_tools fgbio_samtools
+        dedup_umi_group "$in_bam" "$canon_bam" "$sample" "$qc" "$tmp" "$threads" "$sort_threads" \
+            || die "[${sample}] Step 13D: UMI-tolerant grouping failed (see ${LOGFILE}). To fall back to exact-UMI duplicate marking (the v2.0.13 behaviour) use --umi-edits 0."
+        mark_in="$canon_bam"
+    else
+        log "  --umi-edits 0: exact UMI match as in v2.0.13 (no fgbio grouping)"
+    fi
+
+    activate_tools picard
+    local -a rn=()
+    # READ_NAME_REGEX=null: fastp-processed reads (header UMI mode) append the UMI to the read
+    # name, which breaks picard's numeric tile:x:y regex. null also switches optical-duplicate
+    # detection off (UMI de-duplication covers the real duplicates).
+    [[ "$umi_mode" == "header" ]] && rn=(READ_NAME_REGEX=null)
+    log "  -> MarkDuplicates (BARCODE_TAG=RX, DUPLEX_UMI=${dup_flag}, REMOVE_DUPLICATES=true)"
+    if ! java -Xmx"${JAVA_MEM}" -jar "${EBROOTPICARD}/picard.jar" MarkDuplicates \
+            I="${mark_in}" O="${out_bam}" M="${qc}/${sample}_dedup.markdup_metrics.txt" \
+            BARCODE_TAG=RX DUPLEX_UMI="${dup_flag}" \
+            REMOVE_DUPLICATES=true CREATE_INDEX=true \
+            "${rn[@]+"${rn[@]}"}" TMP_DIR="${tmp}" VERBOSITY=WARNING >> "${LOGFILE}" 2>&1
+    then
+        rm -f "${out_bam}"
+        die "[${sample}] Step 13D: picard MarkDuplicates failed (see ${LOGFILE})"
+    fi
+    samtools quickcheck -v "${out_bam}" >> "${LOGFILE}" 2>&1 \
+        || { rm -f "${out_bam}"; die "[${sample}] Step 13D: MarkDuplicates output failed samtools quickcheck (truncated?)"; }
+    check_output "$out_bam" "UMI-deduplicated BAM"
+
+    if (( GROUP_EDITS > 0 )); then
+        dedup_umi_summary "$sample" "$in_bam" "$qc" "$tmp" "$threads" || true
+        do_intermediate_cleanup "step 13D (UMI-canonical BAM)" "$canon_bam"
+    fi
+    return 0
+}
+
+
+# ------------------------------------------------------------------------------
+# invalidate_post_dedup_checkpoints SAMPLE
+#   Called when step 13D (re)runs. Everything computed from the PREVIOUS final BAM is
+#   stale: the post-dedup QC (steps 19, 20, 22a-c) and the VCR step (23*). Normally there
+#   is nothing to clear. It matters when an output directory of v2.0.13 (or of a run with
+#   another --umi-edits) is re-used: 13D runs again, and without this the old QC files
+#   would stay in MultiQC next to the new BAM.
+# ------------------------------------------------------------------------------
+invalidate_post_dedup_checkpoints() {
+    local sample="$1" dir="${CHECKPOINT_BASE}/${1}" f n=0
+    for f in "${dir}"/19_*.done "${dir}"/20_*.done "${dir}"/22*.done "${dir}"/23*.done; do
+        [[ -e "$f" ]] || continue
+        rm -f "$f"
+        n=$(( n + 1 ))
+    done
+    if (( n > 0 )); then
+        warn "[${sample}] step 13D runs again: ${n} checkpoint(s) of the later steps (post-dedup QC, step 23) were cleared; they are recomputed on the new BAM"
+    fi
+    if [[ -e "${OUTPUT_DIR}/${sample}.dedup.vcr.bam" && "${DO_VCR}" != true ]]; then
+        warn "[${sample}] ${sample}.dedup.vcr.bam from an earlier run is still in the output directory and does NOT match the new BAM (run with --vcr to rebuild it, or delete it)"
+    fi
+    return 0
+}
 # ==============================================================================
 # STEP 23 -- VARIANT-CALLING-READY (VCR) BAM   [optional, v2.0.13]
 #   vcr_step SAMPLE FINAL_BAM QC_DIR TMP_DIR THREADS
@@ -1621,7 +2098,26 @@ generate_flowchart() {
     local mode_label
     [[ "$PIPELINE_MODE" == "consensus" ]] \
         && mode_label="consensus (fgbio duplex)" \
-        || mode_label="dedup (picard MarkDuplicates UMI-aware)"
+        || mode_label="dedup (UMI-tolerant: fgbio GroupReadsByUmi + picard MarkDuplicates)"
+    [[ "$PIPELINE_MODE" == "dedup" && "$GROUP_EDITS" -eq 0 ]] \
+        && mode_label="dedup (picard MarkDuplicates, exact UMI)" || true
+
+    # v2.0.14: text of the step-13D node / table row (depends on --umi-edits, --dedup-strands)
+    local _dup_flag=true; [[ "$DEDUP_STRANDS" == "keep" ]] && _dup_flag=false
+    local _s13d_txt _s13d_title _s13d_files_html _s13d_files_md _s13d_tools_md
+    if (( GROUP_EDITS > 0 )); then
+        _s13d_title="13D UMI-tolerant duplicate marking"
+        _s13d_txt="fgbio ${fgb_v} GroupReadsByUmi (paired, max ${GROUP_EDITS} edit(s), min-map-q 0; mapped pairs, primary alignments only)<br/>RX canonicalisation (awk; OX = UMI as sequenced) + samtools ${sam_v} sort<br/>picard ${pic_v} MarkDuplicates<br/>BARCODE_TAG=RX DUPLEX_UMI=${_dup_flag} REMOVE_DUPLICATES=true"
+        _s13d_files_html="<code>{SAMPLE}.dedup.bam</code> FINAL (tags MI, RX, OX)<br/><code>*_dedup.markdup_metrics.txt</code><br/><code>*_grouped.family_size_histogram.txt</code>, <code>*_dedup_umi_mqc.tsv</code>"
+        _s13d_files_md='`{SAMPLE}.dedup.bam` FINAL (tags MI, RX, OX), `*_dedup.markdup_metrics.txt`, `*_grouped.family_size_histogram.txt`, `*_dedup_umi_mqc.tsv`'
+        _s13d_tools_md="fgbio ${fgb_v} (GroupReadsByUmi, --umi-edits ${GROUP_EDITS}) + picard ${pic_v} (MarkDuplicates, DUPLEX_UMI=${_dup_flag})"
+    else
+        _s13d_title="13D duplicate marking (exact UMI, --umi-edits 0)"
+        _s13d_txt="picard ${pic_v} MarkDuplicates (exact UMI, --umi-edits 0)<br/>BARCODE_TAG=RX DUPLEX_UMI=${_dup_flag}<br/>REMOVE_DUPLICATES=true"
+        _s13d_files_html="<code>{SAMPLE}.dedup.bam</code> FINAL<br/><code>*_dedup.markdup_metrics.txt</code>"
+        _s13d_files_md='`{SAMPLE}.dedup.bam` FINAL, `*_dedup.markdup_metrics.txt`'
+        _s13d_tools_md="picard ${pic_v} (MarkDuplicates, DUPLEX_UMI=${_dup_flag})"
+    fi
 
     # Build Mermaid source into $mmd. <br/> = multi-line label separator.
     local mmd
@@ -1638,7 +2134,7 @@ generate_flowchart() {
     S03["03 Cutadapt [FG]<br/>cutadapt '"${cut_v}"'<br/>trimmed_R1/R2.fastq.gz<br/>*.cutadapt.json"]:::fg
     S04["04 FastQC trimmed [BG]<br/>FastQC '"${fqc_v}"'<br/>trimmed_*_fastqc.html/zip"]:::bg
     S05["05 FastqToSam [FG]<br/>picard '"${pic_v}"'<br/>unaligned.bam"]:::fg
-    S06["06 UMI extraction [FG]<br/>fgbio '"${fgb_v}"'<br/>auto: header?CopyUmiFromReadName<br/>or inline?ExtractUmisFromBam<br/>unaligned_umi.bam"]:::fg
+    S06["06 UMI extraction [FG]<br/>fgbio '"${fgb_v}"'<br/>auto: header→CopyUmiFromReadName<br/>or inline→ExtractUmisFromBam<br/>unaligned_umi.bam"]:::fg
     S07["07 SamToFastq [FG]<br/>picard '"${pic_v}"'<br/>align_R1/R2.fastq.gz"]:::fg
     S08["08 '"${ALIGNER}"' mem + samtools sort [FG]<br/>'"${aln_v}"' + samtools '"${sam_v}"'<br/>aligned.bam"]:::fg
     S08b["08b samtools stats [BG]<br/>samtools '"${sam_v}"'<br/>{S}.samtools_stats.txt"]:::bg
@@ -1664,7 +2160,7 @@ generate_flowchart() {
     S18[\"18 AddOrReplaceReadGroups [FG]<br/>picard ${pic_v}<br/>{SAMPLE}.consensus.bam FINAL\"]:::fg"
     else
         mmd+="
-    S13D[\"13D MarkDuplicates UMI-aware [FG]<br/>picard ${pic_v}<br/>BARCODE_TAG=RX DUPLEX_UMI=true<br/>REMOVE_DUPLICATES=true<br/>{SAMPLE}.dedup.bam FINAL\"]:::fg"
+    S13D[\"${_s13d_title} [FG]<br/>${_s13d_txt}<br/>{SAMPLE}.dedup.bam FINAL\"]:::fg"
     fi
 
     mmd+="
@@ -1778,7 +2274,7 @@ generate_flowchart() {
         step_rows+="<tr><td>17</td><td>picard ${pic_v} MergeBamAlignment</td><td>consensus</td><td><code>consensus_merged.bam</code></td><td class='fg-cell'>fg</td></tr>"
         step_rows+="<tr><td>18</td><td>picard ${pic_v} AddOrReplaceReadGroups</td><td>consensus</td><td><code>{SAMPLE}.consensus.bam</code> FINAL</td><td class='fg-cell'>fg</td></tr>"
     else
-        step_rows+="<tr><td>13D</td><td>picard ${pic_v} MarkDuplicates<br/>(BARCODE_TAG=RX, DUPLEX_UMI=true,<br/>REMOVE_DUPLICATES=true)</td><td>dedup</td><td><code>{SAMPLE}.dedup.bam</code> FINAL<br/><code>*_dedup.markdup_metrics.txt</code></td><td class='fg-cell'>fg</td></tr>"
+        step_rows+="<tr><td>13D</td><td>${_s13d_txt}</td><td>dedup</td><td>${_s13d_files_html}</td><td class='fg-cell'>fg</td></tr>"
     fi
     step_rows+="<tr><td>19</td><td>picard ${pic_v} CollectHsMetrics</td><td>shared</td><td><code>*_post.hs_metrics.txt</code></td><td class='bg-cell'>bg</td></tr>"
     step_rows+="<tr><td>20</td><td>samtools ${sam_v} flagstat/idxstats</td><td>shared</td><td><code>*_final.flagstat.txt</code>, <code>*_final.idxstats.txt</code></td><td class='bg-cell'>bg</td></tr>"
@@ -1850,7 +2346,7 @@ MDHEADER
             echo "| 17 MergeBamAlignment (consensus) | picard ${pic_v} | consensus | \`consensus_merged.bam\` | fg |"
             echo "| 18 AddOrReplaceReadGroups | picard ${pic_v} | consensus | \`{SAMPLE}.consensus.bam\` FINAL | fg |"
         else
-            echo "| **13D MarkDuplicates UMI** | picard ${pic_v} | dedup | \`{SAMPLE}.dedup.bam\` FINAL, \`*_dedup.markdup_metrics.txt\` | fg |"
+            echo "| **${_s13d_title}** | ${_s13d_tools_md} | dedup | ${_s13d_files_md} | fg |"
         fi
         echo "| 19 CollectHsMetrics post | picard ${pic_v} | shared | \`*_post.hs_metrics.txt\` | bg |"
         echo "| 20 flagstat + idxstats | samtools ${sam_v} | shared | \`*_final.flagstat.txt\`, \`*_final.idxstats.txt\` | bg |"
@@ -1875,6 +2371,10 @@ MDHEADER
             echo "| fgbio GroupByUmi family size | \`*_grouped.family_size_histogram.txt\` |"
         [[ "$PIPELINE_MODE" == "dedup" ]] && \
             echo "| Picard MarkDuplicates | \`*_dedup.markdup_metrics.txt\` |"
+        [[ "$PIPELINE_MODE" == "dedup" && "$GROUP_EDITS" -gt 0 ]] && {
+            echo "| fgbio GroupByUmi family size (dedup) | \`*_grouped.family_size_histogram.txt\` |"
+            echo "| UMI-tolerant dedup table (custom content) | \`*_dedup_umi_mqc.tsv\` |"
+        }
         echo "| samtools flagstat | \`*_final.flagstat.txt\` |"
         echo "| samtools idxstats | \`*_final.idxstats.txt\` |"
         [[ "$DO_VCR" == true ]] && \
@@ -1887,7 +2387,7 @@ MDHEADER
         echo ""
         echo "## PDF conversion"
         echo ""
-        echo "1. **Browser (recommended):** Open \`pipeline_flowchart.html\` ? File ? Print ? Save as PDF"
+        echo "1. **Browser (recommended):** Open \`pipeline_flowchart.html\` → File → Print → Save as PDF"
         echo "2. **Chromium headless:** \`chromium-browser --headless --print-to-pdf=pipeline_flowchart.pdf ${html_out}\`"
         echo "3. **pandoc** (check: \`module spider pandoc\`): \`pandoc ${html_out} -o pipeline_flowchart.pdf\`"
     } > "$md_out"
@@ -1970,7 +2470,8 @@ MDHEADER
     <tr><td>Aligner</td><td>${ALIGNER} ${ALIGNER_VERSION} (${ALIGNER_REASON})</td></tr>
     <tr><td>Aligner -K chunk</td><td>${BWA_CHUNK}</td></tr>
     <tr><td>GROUP_MIN_MAPQ</td><td>${GROUP_MIN_MAPQ}</td></tr>
-    <tr><td>GROUP_EDITS</td><td>${GROUP_EDITS}</td></tr>
+    <tr><td>GROUP_EDITS (--umi-edits)</td><td>${GROUP_EDITS}</td></tr>
+    <tr><td>DEDUP_STRANDS (--dedup-strands)</td><td>${DEDUP_STRANDS}</td></tr>
     <tr><td>CUTADAPT_QUALITY</td><td>${CUTADAPT_QUALITY}</td></tr>
     <tr><td>CUTADAPT_MIN_LENGTH</td><td>${CUTADAPT_MIN_LENGTH}</td></tr>
     <tr><td colspan="2" style="background:#f0f0f0;font-weight:bold;padding:4px 10px">Flags</td></tr>
@@ -2488,8 +2989,9 @@ process_sample() {
     #
     # Foreground (runs in parallel with bg group):
     #   consensus -> 13: fgbio GroupReadsByUmi
-    #   dedup     -> 13D: picard MarkDuplicates (UMI-aware, duplex,
-    #                     BARCODE_TAG=RX, DUPLEX_UMI=true, REMOVE_DUPLICATES=true)
+    #   dedup     -> 13D: UMI-tolerant duplicate marking (v2.0.14): fgbio
+    #                     GroupReadsByUmi -> one RX per family -> picard MarkDuplicates
+    #                     (BARCODE_TAG=RX, DUPLEX_UMI, REMOVE_DUPLICATES=true); see dedup_step()
     # --------------------------------------------------------------------------
     local need11=true need12_aln=true need12_ins=true need12b=false need13=true
     ckpt_done "$SAMPLE" "11_hs_metrics_pre" && need11=false || true
@@ -2505,7 +3007,7 @@ process_sample() {
     if [[ "$PIPELINE_MODE" == "consensus" ]]; then
         ckpt_done "$SAMPLE" "13_group_umi"  && need13=false || true
     else
-        ckpt_done "$SAMPLE" "13D_markdup"   && need13=false || true
+        ckpt_done "$SAMPLE" "13D_umi_markdup" && need13=false || true
     fi
 
     local use_bg_metrics=false
@@ -2602,26 +3104,12 @@ process_sample() {
                     --family-size-histogram="${QC}/${SAMPLE}_grouped.family_size_histogram.txt"
             check_output "$GROUPED_BAM" "grouped BAM"
         else
-            # MarkDuplicates UMI-aware (duplex)
-            # BARCODE_TAG=RX:        UMI from fgbio CopyUmiFromReadName
-            # DUPLEX_UMI=true:       handles '+' duplex separator
-            # REMOVE_DUPLICATES=true: physically removes duplicates from output BAM
-            ckpt_clear "$SAMPLE" "13D_markdup"
-            activate_tools picard
-            log "  -> MarkDuplicates (BARCODE_TAG=RX, DUPLEX_UMI=true, REMOVE_DUPLICATES=true)"
-            # READ_NAME_REGEX=null: fastp-processed reads (header UMI mode) append
-            # the UMI to the read name, breaking picard's numeric tile:x:y regex.
-            # Setting null suppresses the WARNING flood and explicitly disables
-            # optical duplicate detection (UMI deduplication covers real dups).
-            local _md_rn_regex=""
-            [[ "$_SAMPLE_UMI_MODE" == "header" ]] && _md_rn_regex="READ_NAME_REGEX=null"
-            run_tool "MarkDuplicates (UMI-aware)" \
-                picard_common MarkDuplicates \
-                    I="${PRE_CONS_BAM}" O="${DEDUP_BAM_TMP}" \
-                    M="${QC}/${SAMPLE}_dedup.markdup_metrics.txt" \
-                    BARCODE_TAG=RX DUPLEX_UMI=true \
-                    REMOVE_DUPLICATES=true CREATE_INDEX=true ${_md_rn_regex}
-            check_output "$DEDUP_BAM_TMP" "UMI-deduplicated BAM"
+            # Step 13D (v2.0.14): UMI-tolerant duplicate marking. All details, the tool
+            # chain and the failure handling are in dedup_step() above.
+            ckpt_clear "$SAMPLE" "13D_umi_markdup"
+            invalidate_post_dedup_checkpoints "$SAMPLE"
+            dedup_step "$SAMPLE" "$PRE_CONS_BAM" "$DEDUP_BAM_TMP" "$QC" "$TMP" \
+                "$EFF_THREADS" "$EFF_SORT" "$_SAMPLE_UMI_MODE"
         fi
 
         # Wait for background metrics group
@@ -2660,7 +3148,7 @@ process_sample() {
                 run_tool "samtools index (dedup final)" samtools index "${FINAL_BAM}"
             fi
             check_output "$FINAL_BAM" "deduplicated final BAM"
-            ckpt_mark "$SAMPLE" "13D_markdup"
+            ckpt_mark "$SAMPLE" "13D_umi_markdup"
             do_intermediate_cleanup "step 13D" "$PRE_CONS_BAM"
         fi
 
@@ -2762,19 +3250,11 @@ process_sample() {
             else log "[${SAMPLE}] Step 13 -- already done"; fi
         else
             if [[ "$need13" == true ]]; then
-                step "[${SAMPLE}] Step 13D -- picard MarkDuplicates (UMI-aware, duplex)"
-                ckpt_clear "$SAMPLE" "13D_markdup"
-                activate_tools picard
-                log "  -> MarkDuplicates (BARCODE_TAG=RX, DUPLEX_UMI=true, REMOVE_DUPLICATES=true)"
-                local _md_rn_regex2=""
-                [[ "$_SAMPLE_UMI_MODE" == "header" ]] && _md_rn_regex2="READ_NAME_REGEX=null"
-                run_tool "MarkDuplicates (UMI-aware)" \
-                    picard_common MarkDuplicates \
-                        I="${PRE_CONS_BAM}" O="${DEDUP_BAM_TMP}" \
-                        M="${QC}/${SAMPLE}_dedup.markdup_metrics.txt" \
-                        BARCODE_TAG=RX DUPLEX_UMI=true \
-                        REMOVE_DUPLICATES=true CREATE_INDEX=true ${_md_rn_regex2}
-                check_output "$DEDUP_BAM_TMP" "UMI-deduplicated BAM"
+                step "[${SAMPLE}] Step 13D -- UMI-tolerant duplicate marking (fgbio GroupReadsByUmi + picard MarkDuplicates)"
+                ckpt_clear "$SAMPLE" "13D_umi_markdup"
+                invalidate_post_dedup_checkpoints "$SAMPLE"
+                dedup_step "$SAMPLE" "$PRE_CONS_BAM" "$DEDUP_BAM_TMP" "$QC" "$TMP" \
+                    "$EFF_THREADS" "$EFF_SORT" "$_SAMPLE_UMI_MODE"
                 mv "${DEDUP_BAM_TMP}" "${FINAL_BAM}"
                 local _dedup_idx2="${TMP}/${SAMPLE}_markdup.bai"
                 if [[ -f "$_dedup_idx2" ]]; then
@@ -2784,7 +3264,7 @@ process_sample() {
                     run_tool "samtools index (dedup)" samtools index "${FINAL_BAM}"
                 fi
                 check_output "$FINAL_BAM" "deduplicated final BAM"
-                ckpt_mark "$SAMPLE" "13D_markdup"
+                ckpt_mark "$SAMPLE" "13D_umi_markdup"
                 do_intermediate_cleanup "step 13D" "$PRE_CONS_BAM"
             else log "[${SAMPLE}] Step 13D -- already done"; fi
         fi
@@ -3320,6 +3800,8 @@ main() {
     log "  Aligner                : ${ALIGNER} ${ALIGNER_VERSION}  (${ALIGNER_REASON})"
     log "  Aligner -K chunk       : ${BWA_CHUNK}"
     log "  GroupReadsByUmi MAPQ   : ${GROUP_MIN_MAPQ}  (consensus mode only; --group-min-mapq)"
+    log "  UMI edits (--umi-edits): ${GROUP_EDITS}$( [[ "$PIPELINE_MODE" == "dedup" ]] && { (( GROUP_EDITS > 0 )) && printf "  (dedup: fgbio-grouped, ONE UMI per family, then picard)" || printf "  (dedup: exact UMI match, as v2.0.13)"; } || printf "  (consensus: fgbio GroupReadsByUmi --edits)" )"
+    log "  Dedup strands          : ${DEDUP_STRANDS}  (dedup mode; collapse = picard DUPLEX_UMI=true)"
     log "  VCR BAM (step 23)      : ${DO_VCR}$( [[ "$DO_VCR" == true ]] && printf "  (drop=%s, min MAPQ=%s, keep full BAM=%s)" "$VCR_DROP" "$VCR_MIN_MAPQ" "$( [[ "$VCR_ONLY" == true ]] && echo no || echo yes )" )"
     log "  Cleanup tmp (end)      : ${DO_CLEANUP}"
     log "  Cleanup intermediate   : ${DO_INTERMEDIATE_CLEANUP}"
@@ -3340,6 +3822,14 @@ main() {
 
     check_ram
     probe_modules
+
+    # v2.0.14: UMI-tolerant duplicate marking. The awk helper is written and tested, and the
+    # fgbio options are probed, ONCE here (parent shell); the sample subshells inherit them.
+    if [[ "$PIPELINE_MODE" == "dedup" ]] && (( GROUP_EDITS > 0 )); then
+        write_umi_canon_awk
+        umi_canon_selftest
+        probe_fgbio_features
+    fi
 
     check_disk_space "$OUTPUT_DIR" 150
     prepare_interval_lists
