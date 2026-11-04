@@ -1,10 +1,89 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_preprocess.sh                                              v2.0.14
+# twist_umi_preprocess.sh                                              v2.0.15
 #
 # FASTQ (demultiplexed, PE150) -> consensus OR UMI-aware-deduplicated BAM
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
 # AUTHOR:   Nick Veltmaat
+#
+# CHANGES IN v2.0.15:
+#
+#   WHY  (IGV dumps of suspicious MNVs after v2.0.14 + --vcr: the UMI tolerance and the VCR
+#         filter removed part of the false MNVs, not all of them)
+#     Most of the remaining ones are class C1, the MAPPED JUNK MATE: one read of a pair is poly-G
+#     (a dark R2) or a 30-50 bp stub that maps with MAPQ 0 on another contig. The pair still counts
+#     as "mapped, MAPQ >= 1", so it passes every v2.0.14 filter. picard and fgbio key a duplicate
+#     set on the unclipped 5' positions of BOTH reads, so every PCR copy of ONE molecule gets a
+#     different junk position and a different key: the copies are never collapsed, and one error
+#     that sits on all copies is counted once per copy (a false MNV with "support").
+#     Fingerprint (one FFPE batch, v2.0.14 output): pairs with the mate on another contig 1.0 %
+#     before dedup -> 7.3 % after (plasma 1.9 % -> 7.6 %); properly paired 98.7 % -> 92.2 %.
+#     Not fixed here (neither is a mate problem): class C2 (5' end jitter, chimeric 5' clips) and
+#     class B (both mates of one template are counted by a read-based caller).
+#
+#   FIX 1: PROPER-PAIR GATE      --dedup-proper-pair on|off   (default on; step 13D)
+#                                --vcr-proper-pair  on|off    (default on; step 23)
+#                                --max-insert INT             (default 1000; 0 = flag 0x2 only)
+#     Only pairs with flag 0x2 and |TLEN| <= --max-insert go on into duplicate marking (step 13D,
+#     BEFORE fgbio GroupReadsByUmi; only with --umi-edits > 0, so --umi-edits 0 stays the v2.0.13
+#     path) and into the VCR BAM (step 23: the same filter, so it removes nothing more when the
+#     13D gate has run). The |TLEN| cap is needed: picard MergeBamAlignment (step 09,
+#     ALIGNER_PROPER_PAIR_FLAGS=false) sets 0x2 for every same-contig FR pair, however far apart.
+#     The numbers are logged and shown in MultiQC: {SAMPLE}_dedup_umi (Not_proper_pair_removed,
+#     Not_proper_pair_pct) and {SAMPLE}_vcr (Not_proper_pair_removed). The flowchart shows the gate.
+#     The TLEN expression is samtools view -e, which needs samtools >= 1.12: a start-up self-test
+#     with the module the samples will use stops, with the remedies, if it is not understood.
+#     The gate, the self-test and the VCR checkpoint were tested with samtools 1.17 (the Nibbler
+#     module SAMtools/1.17-GCCcore-11.3.0, compiled from the 1.17 source) and with 1.19.2.
+#     Cost: about 1.3 % of the pairs before dedup (FFPE batch), about 3 % in plasma.
+#     Checked with real fgbio 2.2.1, picard 2.27.5, samtools 1.19.2 and bwa on simulated data
+#     (14,517 pairs, 2,947 molecules after dedup of the clean data; 440 pairs got a junk mate:
+#     220 on another contig and 220 on the same contig 50-70 kb away):
+#                                    v2.0.14     v2.0.15 (default)   --max-insert 0
+#       junk pairs removed           0           440                 299
+#       molecules (unique pairs)     3,355       2,927               3,064
+#       not properly paired          8.7 %       0.0 %               0.0 %
+#       far same-contig pairs left   213         0                   133 (picard flags them 0x2)
+#     Net 20 molecules fewer than on the clean data (2,947 -> 2,927): that is the price of the gate,
+#     a real molecule is lost when every copy of it has a junk mate.
+#     --no-dedup-proper-pair --no-vcr-proper-pair gives the v2.0.14 records again (the same records;
+#     on clean data the gate removes 0 pairs).
+#
+#   FIX 2: THE VCR CHECKPOINT KNOWS ITS SETTINGS
+#     The marker 23_vcr_bam.done now stores a signature (--vcr-drop, --vcr-min-mapq,
+#     --vcr-proper-pair, --max-insert). Same settings: step 23 is skipped. Other settings, or a
+#     marker from v2.0.13/14 (those runs had no gate): only step 23 (+ 23b/c/d and the filter
+#     table) is redone from the full BAM, with a warning that says why. A v2.0.13/14 VCR BAM is
+#     kept when the gate is off (that is what it holds). If the full BAM is gone (--vcr-only) the
+#     sample stops and spells out the two ways out.
+#     So a finished v2.0.14 run is brought up to date by re-running the SAME command: nothing
+#     before step 23 is recomputed. (Gating the finished 13D BAM with -f 2 -F 2304 -q 1 gives the
+#     same records as gating inside 13D, because a junk pair never shares a duplicate key with a
+#     good one.)
+#
+#   FIX 3: THE RAW FASTQs ARE LOOKED UP ONLY WHEN SOMETHING STILL READS THEM
+#     v2.0.14 searched --input-dir for the raw FASTQs of every sample first, so a finished run could
+#     not be extended (e.g. with --vcr) once the FASTQs were moved or deleted ("No R1 FASTQ found").
+#     They are read only by step 01, by the merged FASTQs made there (steps 02 and 03; for ONE lane
+#     the merged file is a symlink) and by step 06 with --umi-mode auto. v2.0.15 asks for them only
+#     in those cases:
+#       step 01 not done, or --force                      -> needed (clear error when missing)
+#       step 03 open and the merged FASTQs are gone       -> step 01 is redone, needs them
+#       step 06 open with --umi-mode auto                 -> needed (hint: --umi-mode header)
+#       step 02 (FastQC raw) open, merged FASTQs gone     -> FastQC skipped with a warning (QC only)
+#       none of these                                     -> no lookup; a missing --input-dir is
+#                                                            only a warning
+#     At start-up this is checked for all samples at once: if one still needs the FASTQs and
+#     --input-dir does not exist, the run stops BEFORE any work.
+#
+#   UNCHANGED ON PURPOSE
+#     --vcr-min-mapq default 1; --umi-edits 0 = the v2.0.13 path (no gate); MNVista is not touched;
+#     the UMI mode is still not remembered between runs (a re-run with --umi-mode auto and an open
+#     step 06 needs a FASTQ, or use --umi-mode header).
+#
+#   KNOWN LIMITS
+#     A junk mate that lands on the SAME contig within --max-insert in FR orientation looks like a
+#     real pair and passes the gate (how often is not measured), and so do classes B and C2.
 #
 # CHANGES IN v2.0.14:
 #
@@ -486,6 +565,11 @@
 #   sbatch ... --mode dedup --error-rate \
 #     --known-sites /path/to/Homo_sapiens_assembly38.dbsnp138.vcf.gz
 #
+# QUICK START (v2.0.15: proper-pair gate on by default, in step 13D and in the VCR BAM):
+#   sbatch ... --mode dedup --vcr                 (= gate: flag 0x2 and |TLEN| <= --max-insert 1000)
+#   v2.0.14 filters again: --no-dedup-proper-pair --no-vcr-proper-pair
+#   flag 0x2 only (no length cap, far same-contig junk pairs stay): --max-insert 0
+#
 # QUICK START (v2.0.14: UMI-tolerant duplicate marking is the default in dedup mode):
 #   sbatch ... --mode dedup                       (= --umi-edits 1 --dedup-strands collapse)
 #   exact UMI as in v2.0.13: --umi-edits 0        very noisy run: --umi-edits 2
@@ -494,10 +578,12 @@
 #   sbatch ... --mode dedup --aligner auto --vcr --vcr-only
 #   (keep both BAMs: leave out --vcr-only;  stricter MAPQ: --vcr-min-mapq 20)
 #
-# ADD THE VCR BAM TO A RUN THAT IS ALREADY FINISHED:
+# ADD / REBUILD THE VCR BAM OF A RUN THAT IS ALREADY FINISHED (v2.0.15: the raw FASTQs may be gone):
 #   re-run the SAME command with the SAME --output-dir plus --vcr [--vcr-only];
-#   every finished step is skipped (checkpoints) and only step 23 runs.
+#   every finished step is skipped (checkpoints) and only step 23 runs. A VCR BAM made by v2.0.13/14,
+#   or with other VCR settings, is rebuilt (the marker stores the settings); do NOT add --force.
 # ==============================================================================
+#SBATCH --partition=cpu_r6515
 #SBATCH --job-name=twist_umi_preprocess
 #SBATCH --cpus-per-task=60
 #SBATCH --mem=450G
@@ -509,7 +595,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.14"
+readonly SCRIPT_VERSION="2.0.15"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
@@ -581,8 +667,18 @@ VCR_DROP="both"           # supplementary | secondary | both
 VCR_MIN_MAPQ=1            # 0 = no MAPQ filter; 1 = drop only MAPQ-0 (ambiguous multi-mappers)
 VCR_ONLY=false            # true = delete the full final BAM once the VCR BAM is verified
 
+# -- Proper-pair gate (v2.0.15) -------------------------------------------------
+# Keeps only properly paired reads (samtools flag 0x2) whose template length is at most
+# MAX_INSERT, in step 13D (before fgbio GroupReadsByUmi) and in step 23 (VCR BAM).
+# Why: a "junk mate" (poly-G dark R2, or a 30-50 bp MAPQ-0 stub on a random contig) gives
+# every PCR copy of ONE molecule a different duplicate key, so the copies never collapse.
+DEDUP_PROPER_PAIR=true    # --dedup-proper-pair on|off : gate in step 13D (only when --umi-edits > 0)
+VCR_PROPER_PAIR=true      # --vcr-proper-pair  on|off : gate in step 23
+MAX_INSERT=1000           # --max-insert INT : also require |TLEN| <= INT bp (0 = flag 0x2 only)
+
 # -- Required arguments --------------------------------------------------------
 INPUT_DIR=""
+INPUT_DIR_MISSING=false   # v2.0.15: set by validate_inputs() when --input-dir does not exist but no sample needs it
 OUTPUT_DIR=""
 SAMPLE_SHEET=""
 REFERENCE=""
@@ -687,6 +783,9 @@ USAGE
 
 REQUIRED
   --input-dir   DIR   Directory containing demultiplexed FASTQ.gz files
+                      (v2.0.15: the raw FASTQs are only read when step 01 or the UMI auto-detect of
+                      step 06 still has to run. Re-running a finished sample, e.g. to add --vcr,
+                      works after the raw FASTQs have been moved away.)
   --output-dir  DIR   Output directory (created if absent)
   --sample-sheet FILE One sample ID per line
   --reference   FILE  Reference FASTA (requires .fai and .dict)
@@ -730,8 +829,10 @@ OPTIONAL
                                    picard MarkDuplicates runs.  0 = exact UMI (v2.0.13)
                                    With N > 0 the BAM keeps primary alignments of fully mapped
                                    pairs only (N-in-UMI pairs, pairs with an unmapped read or
-                                   mate and secondary/supplementary records are left out; the
-                                   counts are logged and in the MultiQC table)
+                                   mate and secondary/supplementary records are left out; since
+                                   v2.0.15 also pairs that are not properly paired, see the
+                                   PROPER-PAIR GATE below; the counts are logged and in the
+                                   MultiQC table)
                         consensus: fgbio GroupReadsByUmi --edits
   --dedup-strands STR dedup mode: collapse | keep  [default: ${DEDUP_STRANDS}]
                         collapse: top- and bottom-strand copies of one molecule count
@@ -764,6 +865,28 @@ VARIANT-CALLING-READY BAM  (v2.0.13, optional step 23)
   --vcr-only          Implies --vcr. Once the VCR BAM is verified and all QC on the
                       full BAM is done, delete the full final BAM + index.
                       [default: keep both]
+  Since v2.0.15 the VCR checkpoint remembers the settings the VCR BAM was built with (--vcr-drop,
+  --vcr-min-mapq, --vcr-proper-pair, --max-insert). To add the VCR BAM to a finished run, or to
+  rebuild it with other settings: re-run the SAME command with the SAME --output-dir and the new
+  options. Only step 23 (+ its QC) runs again; the raw FASTQs may be gone.
+
+PROPER-PAIR GATE  (v2.0.15)
+  A "junk mate" (a poly-G dark R2, or a 30-50 bp MAPQ-0 stub on a random contig) is mapped, so it
+  survives every earlier filter. It gives each PCR copy of ONE molecule a different duplicate key
+  (picard and fgbio use the unclipped 5' positions of BOTH reads), so the copies are never
+  collapsed and one error is counted as several molecules. The gate removes such pairs.
+  --dedup-proper-pair [on|off]
+                      Step 13D (dedup mode, only with --umi-edits > 0): keep only properly paired
+                      reads (flag 0x2) with |template length| <= --max-insert, BEFORE grouping
+                      and duplicate marking.  [default: on]   Costs ~1-3 % of the pairs; the
+                      counts are logged and shown in the MultiQC table {SAMPLE}_dedup_umi.
+  --no-dedup-proper-pair   Same as --dedup-proper-pair off (= v2.0.14 behaviour)
+  --vcr-proper-pair [on|off]
+                      Step 23: the same gate for the VCR BAM.  [default: on]
+  --no-vcr-proper-pair     Same as --vcr-proper-pair off
+  --max-insert INT    Largest |template length| the gate keeps, in bp.  [default: ${MAX_INSERT}]
+                      0 = test flag 0x2 only. Needed because picard MergeBamAlignment (step 09)
+                      sets 0x2 for every same-contig FR pair, however far apart the mates are.
 
 MODULE OVERRIDES
   --mod-bwa/bwamem2/samtools/fastqc/cutadapt/picard/fgbio/gatk/multiqc/r STR
@@ -791,8 +914,19 @@ EOF
 # ==============================================================================
 # ARGUMENT PARSING
 # ==============================================================================
+# v2.0.15: on|off words for the proper-pair options. Prints true/false; returns 1 (and
+# prints nothing) for any other word, so a following option is never swallowed.
+_opt_bool_value() {
+    case "${1,,}" in
+        on|true|yes|1)   printf 'true'  ;;
+        off|false|no|0)  printf 'false' ;;
+        *)               return 1 ;;
+    esac
+}
+
 parse_args() {
     [[ $# -eq 0 ]] && { usage; exit 0; }
+    local _opt _val
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --input-dir)             INPUT_DIR="$2";              shift 2 ;;
@@ -822,6 +956,16 @@ parse_args() {
             --vcr-drop)              VCR_DROP="$2";               shift 2 ;;
             --vcr-min-mapq)          VCR_MIN_MAPQ="$2";           shift 2 ;;
             --vcr-only)              VCR_ONLY=true; DO_VCR=true;  shift   ;;
+            # v2.0.15 proper-pair gate. A bare flag means "on"; "on|off" may follow.
+            --dedup-proper-pair|--vcr-proper-pair)
+                _opt="$1"
+                if [[ $# -ge 2 ]] && _val="$(_opt_bool_value "$2")"; then shift 2
+                else _val="true"; shift; fi
+                if [[ "$_opt" == "--dedup-proper-pair" ]]; then DEDUP_PROPER_PAIR="$_val"
+                else VCR_PROPER_PAIR="$_val"; fi ;;
+            --no-dedup-proper-pair)  DEDUP_PROPER_PAIR=false;     shift   ;;
+            --no-vcr-proper-pair)    VCR_PROPER_PAIR=false;       shift   ;;
+            --max-insert)            MAX_INSERT="$2";             shift 2 ;;
             --parallel-samples)      PARALLEL_SAMPLES="$2";       shift 2 ;;
             --bg-qc)                 DO_BG_QC=true;               shift   ;;
             --cleanup)               DO_CLEANUP=true;             shift   ;;
@@ -964,8 +1108,30 @@ validate_inputs() {
     [[ "$UMI_MODE" == "auto" || "$UMI_MODE" == "header" || "$UMI_MODE" == "inline" ]] \
         || die "--umi-mode must be 'auto', 'header', or 'inline' (got: '${UMI_MODE}')"
 
-    [[ -d "$INPUT_DIR"    ]] || die "Input dir not found: ${INPUT_DIR}"
     [[ -f "$SAMPLE_SHEET" ]] || die "Sample sheet not found: ${SAMPLE_SHEET}"
+    # v2.0.15: a missing --input-dir is fatal only if some sample still has to read raw FASTQs
+    # (step 01, the merged FASTQs of steps 02/03, or the step-06 UMI auto-detect: see raw_fastq_need).
+    # A finished run that is only extended, e.g. with --vcr, works after the FASTQs were moved away.
+    if [[ ! -d "$INPUT_DIR" ]]; then
+        local _s _first_why="" _need=()
+        while IFS= read -r _s; do
+            [[ -n "$_s" ]] || continue
+            raw_fastq_need "$_s"
+            if [[ -n "$_RAW_NEED_WHY" ]]; then
+                _need+=("$_s")
+                [[ -n "$_first_why" ]] || _first_why="${_s}: ${_RAW_NEED_WHY}"
+            fi
+        done < <(tr -d '\r' < "$SAMPLE_SHEET" | grep -v '^[[:space:]]*$' | grep -v '^[[:space:]]*#')
+        if (( ${#_need[@]} > 0 )); then
+            error "Input dir not found: ${INPUT_DIR}"
+            error "  ${#_need[@]} sample(s) still need their raw FASTQs, e.g. ${_first_why}"
+            [[ "$_first_why" == *": step 06 "* ]] \
+                && error "  If step 06 is the only reason, --umi-mode header (or inline) skips the auto-detect and needs no FASTQ."
+            die   "  Check --input-dir (the raw FASTQs are read by step 01 and, with --umi-mode auto, by step 06)."
+        fi
+        INPUT_DIR_MISSING=true
+        warn "Input dir not found: ${INPUT_DIR} -- continuing: no sample needs its raw FASTQs (step 01 and the UMI detection are done)"
+    fi
     [[ -f "$REFERENCE"    ]] || die "Reference FASTA not found: ${REFERENCE}"
     [[ -f "$TARGET_BED"   ]] || die "Target BED not found: ${TARGET_BED}"
     [[ -f "${REFERENCE}.fai" ]] || die ".fai missing. Run: samtools faidx ${REFERENCE}"
@@ -991,6 +1157,11 @@ validate_inputs() {
         || die "--umi-edits must be an integer from 0 to 5 (got: '${GROUP_EDITS}')"
     [[ "$DEDUP_STRANDS" == "collapse" || "$DEDUP_STRANDS" == "keep" ]] \
         || die "--dedup-strands must be 'collapse' or 'keep' (got: '${DEDUP_STRANDS}')"
+    [[ "$MAX_INSERT" =~ ^[0-9]+$ ]] \
+        || die "--max-insert must be a non-negative integer, in bp (got: '${MAX_INSERT}'); 0 = test flag 0x2 only"
+    if (( MAX_INSERT > 0 && MAX_INSERT < 300 )); then
+        warn "--max-insert ${MAX_INSERT}: shorter than many real fragments (cfDNA ~170 bp, FFPE up to ~300 bp or more); the gate would remove real pairs. The default is 1000."
+    fi
     if (( GROUP_EDITS > 2 )); then
         warn "--umi-edits ${GROUP_EDITS}: more than 2 mismatches in a 5+5 bp UMI pair starts to merge different molecules (see the v2.0.14 notes); 1 is the recommended value."
     fi
@@ -1329,7 +1500,7 @@ align_and_sort() {
 }
 
 # ==============================================================================
-# STEP 13D -- UMI-TOLERANT DUPLICATE MARKING  (dedup mode)             [v2.0.14]
+# STEP 13D -- UMI-TOLERANT DUPLICATE MARKING  (dedup mode)   [v2.0.14; gate v2.0.15]
 #
 #   dedup_step SAMPLE IN_BAM OUT_BAM QC_DIR TMP_DIR THREADS SORT_THREADS UMI_MODE
 #
@@ -1350,6 +1521,20 @@ align_and_sort() {
 #        how a tool wrote MQ/MC on such pairs (fgbio aborts when the unmapped read of a
 #        half-mapped pair has no MQ tag: reproduced with a hand-made BAM, not with picard output).
 #        The number of records left out is logged. --umi-edits 0 keeps them (v2.0.13 behaviour).
+#     0b. v2.0.15 PROPER-PAIR GATE (--dedup-proper-pair, default on), the same samtools call as 0:
+#        -f 2 and |TLEN| <= --max-insert (default 1000). picard AND fgbio key a duplicate set on the
+#        unclipped 5' positions of BOTH reads of a template. A "junk mate" (a poly-G dark R2, or a
+#        30-50 bp MAPQ-0 stub on a random contig) is MAPPED, so '-F 12' keeps it, and every PCR copy
+#        of ONE molecule then has a different junk position: the copies never collapse and a single
+#        error is counted once per copy (the "mate elsewhere" cases, class C1 of the IGV review).
+#        A properly paired read has its mate in FR orientation on the same contig. The |TLEN| cap is
+#        needed because picard MergeBamAlignment (step 09, ALIGNER_PROPER_PAIR_FLAGS=false) sets 0x2 for
+#        every same-contig FR pair, however far apart. What the gate removes goes to a side file
+#        (samtools view -U), is counted (primary, fully mapped records only) and deleted; the number is
+#        logged and shown in the MultiQC table. Not applied with --umi-edits 0 (the v2.0.13 path).
+#        Measured on one FFPE batch (v2.0.14 output): 1.3 % of the pairs are not properly paired before
+#        dedup (plasma ~3 %), and the pairs with the mate on another contig grow from 1.0 % before to
+#        7.3 % after dedup (plasma 1.9 % -> 7.6 %), i.e. they are exactly what dedup fails to collapse.
 #     1. fgbio GroupReadsByUmi --strategy paired --edits N --min-map-q 0
 #        Templates with the same unclipped 5' ends of both reads and UMIs within N
 #        edits form one family; every record gets MI = <family>/A or <family>/B.
@@ -1532,21 +1717,88 @@ probe_fgbio_features() {
     set -euo pipefail; _LAST_TOOLSET=""
 }
 
+# ------------------------------------------------------------------------------
+# v2.0.15 -- PROPER-PAIR GATE (step 13D stage 0 and step 23)
+#   _pp_gate_args   fills the global array PP_GATE_ARGS with the samtools view filter:
+#                     -f 2                                  properly paired (flag 0x2)
+#                     -e 'tlen >= -N && tlen <= N'          only when --max-insert N > 0
+#   _pp_gate_text   the same filter in words (for logs and MultiQC text)
+#   Why both parts: picard MergeBamAlignment (step 09, ALIGNER_PROPER_PAIR_FLAGS=false) sets
+#   0x2 for every pair on ONE contig in FR orientation, however far apart the mates are, so a
+#   junk mate that landed on the same contig 5 Mb away would pass a plain '-f 2'. The |TLEN| cap
+#   closes that gap. Pairs with the mate on another contig have TLEN 0 but never carry 0x2.
+#   A global array (not command substitution) keeps the quoted -e expression in one piece
+#   although IFS is newline+tab in this script.
+# ------------------------------------------------------------------------------
+PP_GATE_ARGS=()
+_pp_gate_args() {
+    PP_GATE_ARGS=(-f 2)
+    if (( MAX_INSERT > 0 )); then
+        PP_GATE_ARGS+=(-e "tlen >= -${MAX_INSERT} && tlen <= ${MAX_INSERT}")
+    fi
+}
+_pp_gate_text() {
+    if (( MAX_INSERT > 0 )); then printf 'proper pair (flag 0x2) and |TLEN| <= %s bp' "${MAX_INSERT}"
+    else                          printf 'proper pair (flag 0x2)'; fi
+}
+# the same in words, free of the characters that break Mermaid labels, HTML and markdown tables (< > | &)
+_pp_gate_words() {
+    if (( MAX_INSERT > 0 )); then printf 'proper pair (flag 0x2), template length max %s bp' "${MAX_INSERT}"
+    else                          printf 'proper pair (flag 0x2)'; fi
+}
+
+# Startup self-test, once in the parent shell: does the samtools that is loaded here apply
+# the gate as intended? (the '-e' filter expressions exist since samtools 1.12; 'tlen' and the
+# sign handling are checked on five hand-made records instead of being assumed)
+#   records: 2 x proper pair with TLEN +/-300, 2 x proper pair with TLEN +/-5000, 1 x mate on
+#   another contig (flag 65, no 0x2, TLEN 0)
+pp_gate_selftest() {
+    local out expect=0
+    _pp_gate_args
+    out="$(printf '%b' \
+        '@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:c1\tLN:100000\n@SQ\tSN:c2\tLN:100000\n' \
+        'a\t99\tc1\t100\t60\t10M\t=\t400\t300\tACGTACGTAC\tIIIIIIIIII\n' \
+        'a\t147\tc1\t400\t60\t10M\t=\t100\t-300\tACGTACGTAC\tIIIIIIIIII\n' \
+        'b\t99\tc1\t100\t60\t10M\t=\t5100\t5000\tACGTACGTAC\tIIIIIIIIII\n' \
+        'b\t147\tc1\t5100\t60\t10M\t=\t100\t-5000\tACGTACGTAC\tIIIIIIIIII\n' \
+        'c\t65\tc1\t100\t60\t10M\tc2\t100\t0\tACGTACGTAC\tIIIIIIIIII\n' \
+        | samtools view -c "${PP_GATE_ARGS[@]}" - 2>> "${LOGFILE}")" || out="error"
+    # expected: the TLEN +/-300 pair always passes (MAX_INSERT 0 = no cap, or >= 300); the
+    # TLEN +/-5000 pair passes only without a cap or with a cap >= 5000; the c2 mate never
+    if (( MAX_INSERT == 0 || MAX_INSERT >= 300 )); then expect=$(( expect + 2 )); fi
+    if (( MAX_INSERT == 0 || MAX_INSERT >= 5000 )); then expect=$(( expect + 2 )); fi
+    if [[ "$out" != "$expect" ]]; then
+        die "Proper-pair gate self-test failed with $(samtools --version 2>/dev/null | head -n 1): of 5 test records ${expect} should pass the gate (${out} did; gate = $(_pp_gate_text)). The loaded samtools probably does not support the filter expression (needs >= 1.12): load a newer one (--mod-samtools), or use --max-insert 0, or switch the gate off (--no-dedup-proper-pair --no-vcr-proper-pair)."
+    fi
+    log "Proper-pair gate self-test passed ($(_pp_gate_text); $(samtools --version 2>/dev/null | head -n 1))"
+}
+
 # Steps 1-3 of the chain (see header). One pipe; every stage's exit code is checked.
 #   dedup_umi_group IN_BAM OUT_BAM SAMPLE QC TMP THREADS SORT_THREADS
+# v2.0.15: stage 0 also applies the proper-pair gate (--dedup-proper-pair). The records the gate
+# rejects go to a side file (samtools view -U) and are counted afterwards: primary, fully mapped
+# records only (-F 2316 = unmapped + mate unmapped + secondary + supplementary), so the number
+# is what the GATE removed, not what '-F 12' or fgbio would have dropped anyway.
 dedup_umi_group() {
     local in_bam="$1" out_bam="$2" sample="$3" qc="$4" tmp="$5" threads="$6" sort_threads="$7"
     local partial="${out_bam%.bam}.partial.bam"
     local stats="${tmp}/${sample}_umi_canon.stats"
+    local gate_bam="${tmp}/${sample}_gate_dropped.bam" gate_stats="${tmp}/${sample}_gate.stats"
     local vthreads=$(( threads < 4 ? threads : 4 ))      # BAM -> SAM text for one awk process: 4 decompression threads are plenty
-    local -a fg_extra=() ps=()
+    local -a fg_extra=() ps=() gate=()
     if [[ "$FG_HAS_GROUPING_METRICS" == true ]]; then
         fg_extra+=(--grouping-metrics="${qc}/${sample}_grouped.grouping_metrics.txt")
     fi
-    rm -f "${partial}" "${out_bam}" "${stats}"
-    log "  -> mapped pairs only | fgbio GroupReadsByUmi (paired, edits ${GROUP_EDITS}, min-map-q 0) | RX canonicalisation | samtools sort"
+    rm -f "${partial}" "${out_bam}" "${stats}" "${gate_bam}" "${gate_stats}"
+    local gate_txt=""
+    if [[ "$DEDUP_PROPER_PAIR" == true ]]; then
+        _pp_gate_args
+        gate=("${PP_GATE_ARGS[@]}" -U "${gate_bam}")
+        gate_txt=" + $(_pp_gate_text)"
+    fi
+    log "  -> mapped pairs only${gate_txt} | fgbio GroupReadsByUmi (paired, edits ${GROUP_EDITS}, min-map-q 0) | RX canonicalisation | samtools sort"
     # No 'set -e' surprises: the pipeline sits in an 'if', PIPESTATUS is read in the else branch.
-    if samtools view -b -u -F 12 -@ "${vthreads}" "${in_bam}" 2>> "${LOGFILE}" \
+    if samtools view -b -u -F 12 "${gate[@]+"${gate[@]}"}" -@ "${vthreads}" "${in_bam}" 2>> "${LOGFILE}" \
        | fgbio --tmp-dir="${tmp}" --compression=1 --log-level=Warning \
             GroupReadsByUmi --strategy=paired --edits="${GROUP_EDITS}" --min-map-q=0 \
             --raw-tag=RX "${fg_extra[@]+"${fg_extra[@]}"}" \
@@ -1564,13 +1816,23 @@ dedup_umi_group() {
     for c in "${ps[@]}"; do codes+="${c} "; [[ "$c" != "0" ]] && bad=true; done
     if [[ "$bad" == true ]]; then
         error "  GroupReadsByUmi pipeline failed (exit codes filter/fgbio/view/awk/sort: ${codes}) -- see log: ${LOGFILE}"
-        rm -f "${partial}"; return 1
+        rm -f "${partial}" "${gate_bam}"; return 1
     fi
     if ! samtools quickcheck -v "${partial}" >> "${LOGFILE}" 2>&1 || [[ ! -s "${stats}" ]]; then
         error "  GroupReadsByUmi pipeline produced a truncated BAM or no statistics -- see log: ${LOGFILE}"
-        rm -f "${partial}"; return 1
+        rm -f "${partial}" "${gate_bam}"; return 1
     fi
     mv "${partial}" "${out_bam}"
+    # v2.0.15: how many primary, fully mapped records did the gate remove? Counting is a
+    # reporting step and must never fail the sample: "NA" is written when it does.
+    if [[ "$DEDUP_PROPER_PAIR" == true ]]; then
+        local n_gate=""
+        n_gate="$(samtools view -c -F 2316 -@ "${vthreads}" "${gate_bam}" 2>> "${LOGFILE}" || true)"
+        [[ "$n_gate" =~ ^[0-9]+$ ]] || n_gate="NA"
+        printf 'gate_dropped\t%s\n' "$n_gate" > "${gate_stats}" \
+            || warn "[${sample}] could not write ${gate_stats} (non-fatal)"
+    fi
+    rm -f "${gate_bam}"
     return 0
 }
 
@@ -1582,10 +1844,17 @@ dedup_umi_summary() {
     local fs="${tmp}/${sample}_13D_input.flagstat.tmp"
     local n_in="NA" n_sp="NA" n_grp="NA" n_fam="NA" n_rx="NA" n_oth="NA" pct_rx="NA"
     local ex="NA" dup="NA" pdup="NA" uniq="NA" n_sec n_sup
+    local n_gate="0" pct_gate="NA" gate_txt="gate OFF (--no-dedup-proper-pair)" gate_words="gate off"
     [[ -s "$stats" ]] || { warn "[${sample}] UMI summary skipped: no statistics file (non-fatal)"; return 0; }
     n_grp="$(awk -F'\t' '$1=="records"{print $2}'      "$stats" 2>/dev/null || true)"; n_grp="${n_grp:-NA}"
     n_fam="$(awk -F'\t' '$1=="molecules"{print $2}'    "$stats" 2>/dev/null || true)"; n_fam="${n_fam:-NA}"
     n_rx="$(awk -F'\t' '$1=="rx_rewritten"{print $2}'  "$stats" 2>/dev/null || true)"; n_rx="${n_rx:-NA}"
+    # v2.0.15: primary, fully mapped records removed by the proper-pair gate (counted in dedup_umi_group)
+    if [[ "$DEDUP_PROPER_PAIR" == true ]]; then
+        gate_txt="$(_pp_gate_text)"; gate_words="$(_pp_gate_words)"
+        n_gate="$(awk -F'\t' '$1=="gate_dropped"{print $2}' "${tmp}/${sample}_gate.stats" 2>/dev/null || true)"
+        n_gate="${n_gate:-NA}"
+    fi
     # one flagstat pass gives total + secondary + supplementary (needed to explain what fgbio left out)
     if samtools flagstat -@ "$(( threads < 4 ? threads : 4 ))" "${in_bam}" > "$fs" 2>> "${LOGFILE}" && [[ -s "$fs" ]]; then
         n_in="$(_fs_total "$fs")";  n_in="${n_in:-NA}"
@@ -1595,6 +1864,13 @@ dedup_umi_summary() {
     rm -f "$fs"
     if [[ "$n_in" =~ ^[0-9]+$ && "$n_sp" =~ ^[0-9]+$ && "$n_grp" =~ ^[0-9]+$ ]]; then
         n_oth=$(( n_in - n_sp - n_grp )); (( n_oth < 0 )) && n_oth=0
+        # the gate's share is reported on its own line; what is left is N-in-UMI + unmapped/half-mapped
+        if [[ "$n_gate" =~ ^[0-9]+$ ]]; then
+            n_oth=$(( n_oth - n_gate )); (( n_oth < 0 )) && n_oth=0
+            if (( n_in > n_sp )); then
+                pct_gate="$(awk -v a="$n_gate" -v b="$(( n_in - n_sp ))" 'BEGIN{printf "%.2f", 100*a/b}')"
+            fi
+        fi
     fi
     if [[ "$n_rx" =~ ^[0-9]+$ && "$n_grp" =~ ^[0-9]+$ && "$n_grp" -gt 0 ]]; then
         pct_rx="$(awk -v a="$n_rx" -v b="$n_grp" 'BEGIN{printf "%.2f", 100*a/b}')"
@@ -1611,6 +1887,7 @@ dedup_umi_summary() {
     log "  [${sample}] UMI-tolerant duplicate marking  (edits <= ${GROUP_EDITS}, strands = ${DEDUP_STRANDS})"
     log "      records into step 13D                : ${n_in}"
     log "      secondary + supplementary, left out  : ${n_sp}   (fgbio default; the dedup BAM holds primary alignments only)"
+    log "      not properly paired, dropped (gate)  : ${n_gate}   (${pct_gate} % of the primary records; ${gate_txt})"
     log "      dropped (N in UMI, unmapped/half-mapped): ${n_oth}"
     log "      records grouped                      : ${n_grp}"
     log "      UMI families (molecules)             : ${n_fam}"
@@ -1621,11 +1898,11 @@ dedup_umi_summary() {
     {
         printf '# id: "dedup_umi"\n'
         printf '# section_name: "UMI-tolerant duplicate marking (step 13D)"\n'
-        printf '# description: "fgbio GroupReadsByUmi (paired, --umi-edits %s) + one UMI per family + picard MarkDuplicates (--dedup-strands %s). Left out = secondary + supplementary alignments. Dropped = templates with an N in the UMI, or with an unmapped read or mate. Sample name = {SAMPLE}_dedup."\n' "$GROUP_EDITS" "$DEDUP_STRANDS"
+        printf '# description: "fgbio GroupReadsByUmi (paired, --umi-edits %s) + one UMI per family + picard MarkDuplicates (--dedup-strands %s). Left out = secondary + supplementary alignments. Not_proper_pair_removed (and _pct) = primary records removed by the proper-pair gate before grouping (%s; 0 = gate off). Dropped = templates with an N in the UMI, or with an unmapped read or mate. Sample name = {SAMPLE}_dedup."\n' "$GROUP_EDITS" "$DEDUP_STRANDS" "$gate_words"
         printf '# plot_type: "table"\n'
-        printf 'Sample\tInput_records\tSecondary_supplementary_left_out\tDropped_N_UMI_or_unmapped\tUMI_families\tRX_rewritten\tRX_rewritten_pct\tPairs_examined\tPair_duplicates\tUnique_pairs\tPercent_duplication\n'
-        printf '%s_dedup\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-            "$sample" "$n_in" "$n_sp" "$n_oth" "$n_fam" "$n_rx" "$pct_rx" "$ex" "$dup" "$uniq" "$pdup"
+        printf 'Sample\tInput_records\tSecondary_supplementary_left_out\tNot_proper_pair_removed\tNot_proper_pair_pct\tDropped_N_UMI_or_unmapped\tUMI_families\tRX_rewritten\tRX_rewritten_pct\tPairs_examined\tPair_duplicates\tUnique_pairs\tPercent_duplication\n'
+        printf '%s_dedup\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$sample" "$n_in" "$n_sp" "$n_gate" "$pct_gate" "$n_oth" "$n_fam" "$n_rx" "$pct_rx" "$ex" "$dup" "$uniq" "$pdup"
     } > "${qc}/${sample}_dedup_umi_mqc.tsv" || warn "[${sample}] could not write ${qc}/${sample}_dedup_umi_mqc.tsv (non-fatal)"
     return 0
 }
@@ -1706,7 +1983,9 @@ invalidate_post_dedup_checkpoints() {
 #   {SAMPLE}.{mode}.vcr.bam  =  FINAL_BAM
 #                               minus records with flag 0x800 and/or 0x100  (--vcr-drop)
 #                               minus records with MAPQ < --vcr-min-mapq    (0 = off)
-#   done in ONE 'samtools view -F <mask> [-q N]' pass. Primary records of
+#                               minus pairs that are not properly paired    (--vcr-proper-pair,
+#                                 v2.0.15: flag 0x2 and |TLEN| <= --max-insert)
+#   done in ONE 'samtools view -F <mask> [-q N] [-f 2 -e ...]' pass. Primary records of
 #   chimeric reads are kept (soft clip + SA tag intact); only the second
 #   half-alignment (supplementary record) is removed.
 #
@@ -1718,6 +1997,14 @@ invalidate_post_dedup_checkpoints() {
 #   QC files   : {SAMPLE}_vcr.flagstat.txt, {SAMPLE}_vcr.samtools_stats.txt,
 #                {SAMPLE}_vcr.hs_metrics.txt, {SAMPLE}_vcr_filter_mqc.tsv
 #                (every name carries the _vcr stage tag: never a bare sample name)
+#
+#   v2.0.15 -- the 23_vcr_bam marker STORES the settings (--vcr-drop, --vcr-min-mapq,
+#   --vcr-proper-pair, --max-insert). Same settings -> step 23 is skipped. Changed settings, or a
+#   marker from v2.0.13/14 (empty; those runs had no gate) -> only step 23 is redone from the full
+#   BAM, together with 23b/c/d and the filter table, and a warning says why. If the full BAM is
+#   gone (--vcr-only) the sample stops with the two ways out spelled out. A v2.0.13/14 marker is
+#   kept as it is when the gate is off (--no-vcr-proper-pair), because that is what it contains.
+#   To add or change the VCR BAM of a finished run: re-run the SAME command with the new options.
 # ==============================================================================
 # flagstat lines read "<QC-passed> + <QC-failed> <label>"; the sum of both is used
 _fs_total()         { awk '/ in total /{print $1+$3; exit}' "$1" 2>/dev/null || true; }
@@ -1727,6 +2014,100 @@ _fs_mapped()        { awk '/^[0-9]+ \+ [0-9]+ mapped \(/{print $1+$3; exit}' "$1
 
 # checkpoint marker present on disk (ckpt_done() answers false under --force)
 _ckpt_exists() { [[ -f "${CHECKPOINT_BASE}/${1}/${2}.done" ]]; }
+
+# v2.0.15: the settings a VCR BAM depends on, stored in the 23_vcr_bam checkpoint. If you add a
+# setting that changes the VCR BAM, add it here (and bump 'vcr-sig-v1') so old BAMs are rebuilt.
+_vcr_signature() {
+    local pp="off"
+    [[ "$VCR_PROPER_PAIR" == true ]] && pp="on:${MAX_INSERT}"
+    printf 'vcr-sig-v1 drop=%s minmapq=%s proper_pair=%s' "$VCR_DROP" "$VCR_MIN_MAPQ" "$pp"
+}
+
+# VCR filter summary: log + MultiQC custom-content table. Non-fatal: a problem only skips it.
+#   vcr_filter_summary SAMPLE FINAL_BAM QC TMP THREADS MASK
+# Every removed record is counted ONCE, so the columns add up:
+#   input = supplementary + secondary + unmapped + MAPQ + not_proper_pair + output
+# v2.0.15: with the proper-pair gate on, the records the OLD filters (-F MASK [-q N]) alone would keep
+# are counted in one extra read-only pass over the full BAM; the gate's share is that number minus
+# the output. With the gate off the arithmetic is the v2.0.13/14 one (flagstat of final and VCR BAM).
+vcr_filter_summary() {
+    local SAMPLE="$1" FINAL_BAM="$2" QC="$3" TMP="$4" THREADS="$5" mask="$6"
+    local fs_vcr="${QC}/${SAMPLE}_vcr.flagstat.txt"
+    local fs_fin="${QC}/${SAMPLE}_final.flagstat.txt"
+    local mqc_tsv="${QC}/${SAMPLE}_vcr_filter_mqc.tsv"
+    local -a q_args=()
+    if (( VCR_MIN_MAPQ > 0 )); then q_args=(-q "${VCR_MIN_MAPQ}"); fi
+    if [[ ! -s "$fs_fin" && -s "$FINAL_BAM" ]]; then
+        activate_tools samtools
+        samtools flagstat -@ "${THREADS}" "${FINAL_BAM}" > "${TMP}/${SAMPLE}_final.flagstat.tmp" 2>> "${LOGFILE}" \
+            && fs_fin="${TMP}/${SAMPLE}_final.flagstat.tmp" || true
+    fi
+    if [[ ! -s "$fs_fin" || ! -s "$fs_vcr" ]]; then
+        warn "[${SAMPLE}] VCR filter summary skipped: flagstat of final and/or VCR BAM unavailable (non-fatal)"
+        return 0
+    fi
+    local n_in n_out n_sup n_sec m_in m_out
+    n_in="$(_fs_total "$fs_fin")";          n_in="${n_in:-0}"
+    n_out="$(_fs_total "$fs_vcr")";         n_out="${n_out:-0}"
+    n_sup="$(_fs_supplementary "$fs_fin")"; n_sup="${n_sup:-0}"
+    n_sec="$(_fs_secondary "$fs_fin")";     n_sec="${n_sec:-0}"
+    m_in="$(_fs_mapped "$fs_fin")";         m_in="${m_in:-$n_in}"
+    m_out="$(_fs_mapped "$fs_vcr")";        m_out="${m_out:-$n_out}"
+    local rm_sup=0 rm_sec=0
+    [[ "$VCR_DROP" != "secondary"     ]] && rm_sup="$n_sup"
+    [[ "$VCR_DROP" != "supplementary" ]] && rm_sec="$n_sec"
+    local rm_other rm_unm rm_mapq rm_pp=0 pp_txt="gate off" pp_words="gate off"
+    if [[ "$VCR_PROPER_PAIR" == true ]]; then
+        pp_txt="$(_pp_gate_text)"; pp_words="$(_pp_gate_words)"
+        local n_pass12=""
+        if [[ -s "$FINAL_BAM" ]]; then
+            activate_tools samtools
+            n_pass12="$(samtools view -@ "${THREADS}" -c -F "${mask}" "${q_args[@]+"${q_args[@]}"}" "${FINAL_BAM}" 2>> "${LOGFILE}" || true)"
+        fi
+        if [[ ! "$n_pass12" =~ ^[0-9]+$ ]]; then
+            warn "[${SAMPLE}] VCR filter summary skipped: the full BAM is needed to count what the gate removed and it is not available (non-fatal)"
+            return 0
+        fi
+        rm_pp=$(( n_pass12 - n_out )); (( rm_pp < 0 )) && rm_pp=0
+        rm_other=$(( n_in - rm_sup - rm_sec - n_pass12 ))     # primary records the MAPQ filter removed
+        (( rm_other < 0 )) && rm_other=0
+        # unmapped records (MAPQ 0) are swept out by any -q >= 1; with -q 0 the gate takes them
+        rm_unm=0
+        if (( VCR_MIN_MAPQ >= 1 )); then rm_unm=$(( n_in - m_in )); fi
+        (( rm_unm > rm_other )) && rm_unm="$rm_other"
+    else
+        rm_other=$(( n_in - rm_sup - rm_sec - n_out ))
+        (( rm_other < 0 )) && rm_other=0
+        # unmapped records (MAPQ 0) are swept out by any -q >= 1 filter
+        rm_unm=$(( (n_in - m_in) - (n_out - m_out) ))
+        (( rm_unm < 0 )) && rm_unm=0
+        (( rm_unm > rm_other )) && rm_unm="$rm_other"
+    fi
+    rm_mapq=$(( rm_other - rm_unm ))
+    local pct
+    pct="$(awk -v a="$n_out" -v b="$n_in" 'BEGIN{ if (b>0) printf "%.2f", 100*a/b; else print "NA" }')"
+    log "  [${SAMPLE}] VCR filter summary  (drop=${VCR_DROP}, min MAPQ=${VCR_MIN_MAPQ}, proper-pair gate: ${pp_txt})"
+    log "      input records          : ${n_in}"
+    log "      supplementary removed  : ${rm_sup}   (flag 0x800)"
+    log "      secondary removed      : ${rm_sec}   (flag 0x100)"
+    log "      unmapped removed       : ${rm_unm}   (MAPQ 0, only if min MAPQ >= 1)"
+    log "      MAPQ-filtered (mapped) : ${rm_mapq}   (MAPQ < ${VCR_MIN_MAPQ}: ambiguous multi-mappers)"
+    log "      not properly paired    : ${rm_pp}   (proper-pair gate; 0 when the gate is off)"
+    log "      output records         : ${n_out}   (${pct} % of input)"
+    if [[ "$n_out" -eq 0 ]]; then
+        warn "[${SAMPLE}] VCR BAM contains no records -- check --vcr-drop / --vcr-min-mapq"
+    fi
+    {
+        printf '# id: "vcr_filter"\n'
+        printf '# section_name: "VCR filter (step 23)"\n'
+        printf '# description: "Records removed from the final BAM to make the variant-calling-ready BAM (drop=%s, min MAPQ=%s, proper-pair gate: %s). Not_proper_pair_removed = records that passed the other filters but were removed by the gate (0 = gate off). Sample name = {SAMPLE}_vcr."\n' "$VCR_DROP" "$VCR_MIN_MAPQ" "$pp_words"
+        printf '# plot_type: "table"\n'
+        printf 'Sample\tInput_records\tSupplementary_removed\tSecondary_removed\tUnmapped_removed\tMAPQ_removed\tNot_proper_pair_removed\tOutput_records\tPercent_kept\n'
+        printf '%s_vcr\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$SAMPLE" "$n_in" "$rm_sup" "$rm_sec" "$rm_unm" "$rm_mapq" "$rm_pp" "$n_out" "$pct"
+    } > "$mqc_tsv" || warn "[${SAMPLE}] could not write ${mqc_tsv} (non-fatal)"
+    return 0
+}
 
 vcr_step() {
     local SAMPLE="$1" FINAL_BAM="$2" QC="$3" TMP="$4" THREADS="$5"
@@ -1740,20 +2121,70 @@ vcr_step() {
     esac
 
     step "[${SAMPLE}] Step 23 -- variant-calling-ready BAM"
+    # v2.0.15: the checkpoint stores the settings the VCR BAM was built with. The BAM is reused
+    # only if they equal the settings requested now; otherwise (and for a v2.0.13/14 marker, which
+    # stores nothing and never had the gate) step 23 - and only step 23 - is redone.
+    local sig stored="" why_rebuild="" have_old=false
+    sig="$(_vcr_signature)"
     if ckpt_done "$SAMPLE" "23_vcr_bam" && [[ -s "$VCR_BAM" ]]; then
-        log "Step 23 already done, skipping"
+        have_old=true
+        stored="$(ckpt_value "$SAMPLE" "23_vcr_bam")"
+        if [[ "$stored" == "$sig" ]]; then
+            log "Step 23 already done with the same settings, skipping  (${sig#vcr-sig-v1 })"
+        elif [[ -z "$stored" && "$VCR_PROPER_PAIR" != true ]]; then
+            # legacy marker (v2.0.13/14) and the gate is off now: that is what v2.0.14 built. Its drop /
+            # min-MAPQ values are not recorded, so they are taken to be the ones requested now.
+            warn "[${SAMPLE}] Step 23: the VCR BAM was written by v2.0.13/14 (settings not recorded); kept as it is, assuming it was built with the settings requested now. To rebuild it: --force, or delete ${VCR_BAM##*/} and ${CHECKPOINT_BASE}/${SAMPLE}/23_vcr_bam.done"
+        elif [[ -z "$stored" ]]; then
+            why_rebuild="the existing VCR BAM was written by v2.0.13/14, without the proper-pair gate"
+        else
+            why_rebuild="the settings changed (built with: ${stored#vcr-sig-v1 }; requested now: ${sig#vcr-sig-v1 })"
+        fi
     else
+        why_rebuild="no finished VCR BAM yet"
+    fi
+
+    if [[ -n "$why_rebuild" ]]; then
+        if [[ "$have_old" == true ]]; then
+            if [[ ! -s "$FINAL_BAM" ]]; then
+                local gate_cmd="-f 2"
+                (( MAX_INSERT > 0 )) && gate_cmd+=" -e 'tlen >= -${MAX_INSERT} && tlen <= ${MAX_INSERT}'"
+                error "[${SAMPLE}] Step 23 has to be redone (${why_rebuild}), but the full BAM no longer exists: ${FINAL_BAM}"
+                error "[${SAMPLE}]   (--vcr-only or an earlier cleanup removed it, so the VCR BAM cannot be rebuilt from it.)"
+                if [[ -z "$stored" ]]; then
+                    error "[${SAMPLE}]   Option 1: keep the existing VCR BAM as it is: re-run with --no-vcr-proper-pair"
+                else
+                    error "[${SAMPLE}]   Option 1: keep the existing VCR BAM as it is: re-run with the settings it was built with (${stored#vcr-sig-v1 })"
+                fi
+                error "[${SAMPLE}]   Option 2: apply the gate to the existing VCR BAM yourself. This gives the same records as a rebuild"
+                error "[${SAMPLE}]             as long as that BAM was built with the same or a weaker --vcr-drop / --vcr-min-mapq:"
+                error "[${SAMPLE}]               samtools view -b ${gate_cmd} -o ${VCR_BAM%.bam}.gated.bam ${VCR_BAM} && samtools index ${VCR_BAM%.bam}.gated.bam"
+                die "[${SAMPLE}] Step 23: cannot be redone without the full BAM"
+            fi
+            warn "[${SAMPLE}] Step 23 is redone: ${why_rebuild}"
+        fi
         ckpt_clear "$SAMPLE" "23_vcr_bam"
+        # everything derived from the old VCR BAM is stale: its QC checkpoints and files, and the filter table
+        ckpt_clear "$SAMPLE" "23b_vcr_flagstat"; ckpt_clear "$SAMPLE" "23c_vcr_stats"; ckpt_clear "$SAMPLE" "23d_vcr_hsmetrics"
+        rm -f "${QC}/${SAMPLE}_vcr.flagstat.txt" "${QC}/${SAMPLE}_vcr.samtools_stats.txt" \
+              "${QC}/${SAMPLE}_vcr.hs_metrics.txt" "${QC}/${SAMPLE}_vcr.per_target_coverage.txt" \
+              "${QC}/${SAMPLE}_vcr_filter_mqc.tsv"
         [[ -s "$FINAL_BAM" ]] \
             || die "[${SAMPLE}] Step 23: final BAM not found (${FINAL_BAM}); cannot build the VCR BAM. Re-run with --force."
         activate_tools samtools
         local partial="${TMP}/${SAMPLE}.vcr.partial.bam"
-        local -a q_args=()
+        local -a q_args=() gate_args=()
         (( VCR_MIN_MAPQ > 0 )) && q_args=(-q "${VCR_MIN_MAPQ}")
+        local gate_txt=""
+        if [[ "$VCR_PROPER_PAIR" == true ]]; then
+            _pp_gate_args; gate_args=("${PP_GATE_ARGS[@]}"); gate_txt=" + $(_pp_gate_text)"
+        fi
         rm -f "$partial" "$VCR_BAM" "$VCR_BAI"
-        log "  -> samtools view -F ${mask}${q_args[0]:+ -q ${VCR_MIN_MAPQ}}   (drop=${VCR_DROP}, min MAPQ=${VCR_MIN_MAPQ})"
+        log "  -> samtools view -F ${mask}${q_args[0]:+ -q ${VCR_MIN_MAPQ}}${gate_txt}   (drop=${VCR_DROP}, min MAPQ=${VCR_MIN_MAPQ})"
         if ! samtools view -@ "${THREADS}" -b -F "${mask}" "${q_args[@]+"${q_args[@]}"}" \
+                "${gate_args[@]+"${gate_args[@]}"}" \
                 -o "${partial}" "${FINAL_BAM}" >> "${LOGFILE}" 2>&1; then
+            rm -f "${partial}"
             die "[${SAMPLE}] Step 23: samtools view (VCR filter) failed"
         fi
         samtools quickcheck -v "${partial}" >> "${LOGFILE}" 2>&1 \
@@ -1763,7 +2194,7 @@ vcr_step() {
             die "[${SAMPLE}] Step 23: samtools index of the VCR BAM failed"
         fi
         check_output "$VCR_BAM" "VCR BAM"
-        ckpt_mark "$SAMPLE" "23_vcr_bam"
+        ckpt_mark "$SAMPLE" "23_vcr_bam" "$sig"
     fi
 
     # ---- 23b: flagstat of the VCR BAM (foreground, quick; needed for the summary)
@@ -1780,55 +2211,8 @@ vcr_step() {
     fi
 
     # ---- filter summary: log + MultiQC custom-content table (non-fatal)
-    local mqc_tsv="${QC}/${SAMPLE}_vcr_filter_mqc.tsv"
-    if [[ ! -s "$mqc_tsv" ]]; then
-        if [[ ! -s "$fs_fin" && -s "$FINAL_BAM" ]]; then
-            activate_tools samtools
-            samtools flagstat -@ "${THREADS}" "${FINAL_BAM}" > "${TMP}/${SAMPLE}_final.flagstat.tmp" 2>> "${LOGFILE}" \
-                && fs_fin="${TMP}/${SAMPLE}_final.flagstat.tmp" || true
-        fi
-        if [[ -s "$fs_fin" && -s "$fs_vcr" ]]; then
-            local n_in n_out n_sup n_sec m_in m_out
-            n_in="$(_fs_total "$fs_fin")";          n_in="${n_in:-0}"
-            n_out="$(_fs_total "$fs_vcr")";         n_out="${n_out:-0}"
-            n_sup="$(_fs_supplementary "$fs_fin")"; n_sup="${n_sup:-0}"
-            n_sec="$(_fs_secondary "$fs_fin")";     n_sec="${n_sec:-0}"
-            m_in="$(_fs_mapped "$fs_fin")";         m_in="${m_in:-$n_in}"
-            m_out="$(_fs_mapped "$fs_vcr")";        m_out="${m_out:-$n_out}"
-            local rm_sup=0 rm_sec=0
-            [[ "$VCR_DROP" != "secondary"     ]] && rm_sup="$n_sup"
-            [[ "$VCR_DROP" != "supplementary" ]] && rm_sec="$n_sec"
-            local rm_other=$(( n_in - rm_sup - rm_sec - n_out ))
-            (( rm_other < 0 )) && rm_other=0
-            # unmapped records (MAPQ 0) are swept out by any -q >= 1 filter
-            local rm_unm=$(( (n_in - m_in) - (n_out - m_out) ))
-            (( rm_unm < 0 )) && rm_unm=0
-            (( rm_unm > rm_other )) && rm_unm="$rm_other"
-            local rm_mapq=$(( rm_other - rm_unm ))
-            local pct
-            pct="$(awk -v a="$n_out" -v b="$n_in" 'BEGIN{ if (b>0) printf "%.2f", 100*a/b; else print "NA" }')"
-            log "  [${SAMPLE}] VCR filter summary  (drop=${VCR_DROP}, min MAPQ=${VCR_MIN_MAPQ})"
-            log "      input records          : ${n_in}"
-            log "      supplementary removed  : ${rm_sup}   (flag 0x800)"
-            log "      secondary removed      : ${rm_sec}   (flag 0x100)"
-            log "      unmapped removed       : ${rm_unm}   (MAPQ 0, only if min MAPQ >= 1)"
-            log "      MAPQ-filtered (mapped) : ${rm_mapq}   (MAPQ < ${VCR_MIN_MAPQ}: ambiguous multi-mappers)"
-            log "      output records         : ${n_out}   (${pct} % of input)"
-            if [[ "$n_out" -eq 0 ]]; then
-                warn "[${SAMPLE}] VCR BAM contains no records -- check --vcr-drop / --vcr-min-mapq"
-            fi
-            {
-                printf '# id: "vcr_filter"\n'
-                printf '# section_name: "VCR filter (step 23)"\n'
-                printf '# description: "Records removed from the final BAM to make the variant-calling-ready BAM (drop=%s, min MAPQ=%s). Sample name = {SAMPLE}_vcr."\n' "$VCR_DROP" "$VCR_MIN_MAPQ"
-                printf '# plot_type: "table"\n'
-                printf 'Sample\tInput_records\tSupplementary_removed\tSecondary_removed\tUnmapped_removed\tMAPQ_removed\tOutput_records\tPercent_kept\n'
-                printf '%s_vcr\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-                    "$SAMPLE" "$n_in" "$rm_sup" "$rm_sec" "$rm_unm" "$rm_mapq" "$n_out" "$pct"
-            } > "$mqc_tsv" || warn "[${SAMPLE}] could not write ${mqc_tsv} (non-fatal)"
-        else
-            warn "[${SAMPLE}] VCR filter summary skipped: flagstat of final and/or VCR BAM unavailable (non-fatal)"
-        fi
+    if [[ ! -s "${QC}/${SAMPLE}_vcr_filter_mqc.tsv" ]]; then
+        vcr_filter_summary "$SAMPLE" "$FINAL_BAM" "$QC" "$TMP" "$THREADS" "$mask" || true
     fi
 
     # ---- 23c/23d: samtools stats + CollectHsMetrics on the VCR BAM (background, non-fatal)
@@ -1923,7 +2307,20 @@ vcr_step() {
 # CHECKPOINT SYSTEM
 # ==============================================================================
 ckpt_done()  { [[ "$FORCE" == true ]] && return 1; [[ -f "${CHECKPOINT_BASE}/${1}/${2}.done" ]]; }
-ckpt_mark()  { mkdir -p "${CHECKPOINT_BASE}/${1}"; touch "${CHECKPOINT_BASE}/${1}/${2}.done"; log "  [DONE] checkpoint: ${2}"; }
+# ckpt_mark SAMPLE STEP [VALUE]   (v2.0.15: an optional VALUE, e.g. a settings signature, is stored
+#                                  in the marker; without it the marker is an empty file as before)
+ckpt_mark()  {
+    mkdir -p "${CHECKPOINT_BASE}/${1}"
+    if [[ $# -ge 3 ]]; then printf '%s\n' "$3" > "${CHECKPOINT_BASE}/${1}/${2}.done"
+    else touch "${CHECKPOINT_BASE}/${1}/${2}.done"; fi
+    log "  [DONE] checkpoint: ${2}"
+}
+# ckpt_value SAMPLE STEP : first line stored in the marker ("" for an empty or missing marker)
+ckpt_value() {
+    local f="${CHECKPOINT_BASE}/${1}/${2}.done" v=""
+    if [[ -f "$f" ]]; then IFS= read -r v < "$f" || true; fi
+    printf '%s' "$v"
+}
 ckpt_clear() { rm -f "${CHECKPOINT_BASE}/${1}/${2}.done"; }
 
 # ==============================================================================
@@ -1980,18 +2377,68 @@ prepare_interval_lists() {
 R1_FILES=()
 R2_FILES=()
 
+# v2.0.15 -- does this sample still have to READ its raw FASTQs?   raw_fastq_need SAMPLE
+# Pure function: it only sets two globals, nothing is logged, created or cleared.
+#   _RAW_NEED_WHY     ""  = the raw FASTQs are not needed; otherwise the reason, in words
+#   _RAW_NEED_REDO01  true = step 01 is marked done but its product (the merged FASTQs that steps
+#                     02/03 read) is gone, so step 01 has to be redone
+# The raw FASTQs are read in exactly three places: step 01 (symlink / concatenate the lanes); the
+# merged FASTQs made there, which steps 02 and 03 read (for ONE lane the merged file is a symlink to
+# the raw file, so it dangles when the raw file was moved); and step 06 (--umi-mode auto reads the
+# first raw R1). Nothing after step 06 touches them. v2.0.14 looked them up always, so a finished
+# run could not be extended (e.g. with --vcr) once the FASTQs were moved or deleted.
+_RAW_NEED_WHY=""
+_RAW_NEED_REDO01=false
+raw_fastq_need() {
+    local s="$1" m1 m2
+    m1="${OUTPUT_DIR}/tmp/${s}/${s}_R1.fastq.gz"     # the same paths as MERGED_R1 / MERGED_R2 in process_sample()
+    m2="${OUTPUT_DIR}/tmp/${s}/${s}_R2.fastq.gz"
+    _RAW_NEED_WHY=""
+    _RAW_NEED_REDO01=false
+    if ! ckpt_done "$s" "01_merge_fastqs"; then
+        _RAW_NEED_WHY="step 01 (merge the FASTQ lanes) has to run"
+        return 0
+    fi
+    # step 03 (cutadapt) reads the merged FASTQs. Step 02 (FastQC raw) does too, but it is QC only:
+    # when only step 02 is open and the merged FASTQs are gone, process_sample() skips it with a
+    # warning (non-fatal) instead of asking for the raw FASTQs.
+    if ! ckpt_done "$s" "03_cutadapt" && { [[ ! -s "$m1" ]] || [[ ! -s "$m2" ]]; }; then
+        _RAW_NEED_WHY="step 03 (cutadapt) still has to run and the merged FASTQs it reads are gone (a symlink to a moved FASTQ?), so step 01 has to be redone"
+        _RAW_NEED_REDO01=true
+        return 0
+    fi
+    if [[ "$UMI_MODE" == "auto" ]] && ! ckpt_done "$s" "06_copy_umi"; then
+        _RAW_NEED_WHY="step 06 has to run and --umi-mode auto reads the first raw R1 FASTQ to detect the UMI format"
+    fi
+    return 0
+}
+
+#   find_fastqs SAMPLE [WHY]    WHY (from raw_fastq_need) only makes the error message more helpful
 find_fastqs() {
-    local sample="$1"
+    local sample="$1" why="${2:-}"
     mapfile -t R1_FILES < <(
-        find "$INPUT_DIR" -maxdepth 1 -type f -name "*.fastq.gz" \
+        find "$INPUT_DIR" -maxdepth 1 -type f -name "*.fastq.gz" 2>/dev/null \
         | grep -F "_${sample}_" | grep -E '_R1\.fastq\.gz$' | sort
     )
     mapfile -t R2_FILES < <(
-        find "$INPUT_DIR" -maxdepth 1 -type f -name "*.fastq.gz" \
+        find "$INPUT_DIR" -maxdepth 1 -type f -name "*.fastq.gz" 2>/dev/null \
         | grep -F "_${sample}_" | grep -E '_R2\.fastq\.gz$' | sort
     )
-    [[ ${#R1_FILES[@]} -gt 0 ]] \
-        || die "[${sample}] No R1 FASTQ found matching *_${sample}_*_R1.fastq.gz"
+    if [[ ${#R1_FILES[@]} -eq 0 ]]; then
+        error "[${sample}] No R1 FASTQ found matching *_${sample}_*_R1.fastq.gz in ${INPUT_DIR}"
+        [[ -n "$why" ]] && error "[${sample}]   The raw FASTQs are needed because: ${why}."
+        error "[${sample}]   Put the FASTQs back (or point --input-dir at them) and re-run the same command."
+        if [[ "$FORCE" == true ]]; then
+            error "[${sample}]   --force redoes every step, step 01 included. To only add a step to a finished run, leave out --force:"
+            error "[${sample}]   the raw FASTQs are then not needed any more."
+        else
+            error "[${sample}]   They are read only by step 01 and, with --umi-mode auto, by step 06. Every finished step is skipped"
+            error "[${sample}]   through ${CHECKPOINT_BASE}/${sample}/*.done, so nothing is recomputed."
+        fi
+        [[ "$UMI_MODE" == "auto" && "$why" == "step 06 "* ]] \
+            && error "[${sample}]   If step 06 is the only reason: --umi-mode header (or inline) skips the auto-detect and needs no FASTQ."
+        die "[${sample}] Raw FASTQs not found"
+    fi
     [[ ${#R1_FILES[@]} -eq ${#R2_FILES[@]} ]] \
         || die "[${sample}] R1/R2 count mismatch: ${#R1_FILES[@]} vs ${#R2_FILES[@]}"
     log "[${sample}] Found ${#R1_FILES[@]} lane(s):"
@@ -2029,8 +2476,9 @@ detect_umi_mode_for_sample() {
     _dlog() { printf "[%s INFO ]  %s\n" "$(date '+%H:%M:%S')" "$*" \
                   >> "${LOGFILE:-/dev/null}"; }
 
-    # R1_FILES is populated by find_fastqs() called unconditionally at the
-    # top of process_sample() before any step checkpoint is checked.
+    # R1_FILES is populated by find_fastqs() at the top of process_sample() whenever this function
+    # will run: raw_fastq_need() asks for the raw FASTQs if --umi-mode is auto and step 06 is not
+    # done (v2.0.15; v2.0.14 called find_fastqs() unconditionally).
     local r1="${R1_FILES[0]:-}"
     if [[ ! -f "$r1" ]]; then
         warn "[${sample}] UMI auto-detect: no R1 FASTQ in R1_FILES, defaulting to header"
@@ -2088,6 +2536,8 @@ generate_flowchart() {
     [[ "$VCR_DROP" == "supplementary" ]] && vcr_mask=2048
     [[ "$VCR_DROP" == "secondary"     ]] && vcr_mask=256
     [[ "$VCR_MIN_MAPQ" -gt 0 ]] && vcr_q=" -q ${VCR_MIN_MAPQ}"
+    # v2.0.15: vcr_q also carries the proper-pair gate, so the node and both tables show it
+    if [[ "$VCR_PROPER_PAIR" == true ]]; then vcr_q+=" + $(_pp_gate_words)"; fi
     sam_v=$(echo "$MOD_SAMTOOLS" | sed 's|.*/||;s/-.*//')
     fqc_v=$(echo "$MOD_FASTQC"   | sed 's|.*/||;s/-.*//')
     cut_v=$(echo "$MOD_CUTADAPT" | sed 's|.*/||;s/-.*//')
@@ -2106,8 +2556,11 @@ generate_flowchart() {
     local _dup_flag=true; [[ "$DEDUP_STRANDS" == "keep" ]] && _dup_flag=false
     local _s13d_txt _s13d_title _s13d_files_html _s13d_files_md _s13d_tools_md
     if (( GROUP_EDITS > 0 )); then
+        # v2.0.15: stage 0 keeps mapped pairs and, by default, only properly paired ones
+        local _s13d_gate="samtools ${sam_v} view -F 12: mapped pairs only"
+        if [[ "$DEDUP_PROPER_PAIR" == true ]]; then _s13d_gate="samtools ${sam_v} view -F 12 -f 2: $(_pp_gate_words)"; fi
         _s13d_title="13D UMI-tolerant duplicate marking"
-        _s13d_txt="fgbio ${fgb_v} GroupReadsByUmi (paired, max ${GROUP_EDITS} edit(s), min-map-q 0; mapped pairs, primary alignments only)<br/>RX canonicalisation (awk; OX = UMI as sequenced) + samtools ${sam_v} sort<br/>picard ${pic_v} MarkDuplicates<br/>BARCODE_TAG=RX DUPLEX_UMI=${_dup_flag} REMOVE_DUPLICATES=true"
+        _s13d_txt="${_s13d_gate}<br/>fgbio ${fgb_v} GroupReadsByUmi (paired, max ${GROUP_EDITS} edit(s), min-map-q 0; primary alignments only)<br/>RX canonicalisation (awk; OX = UMI as sequenced) + samtools ${sam_v} sort<br/>picard ${pic_v} MarkDuplicates<br/>BARCODE_TAG=RX DUPLEX_UMI=${_dup_flag} REMOVE_DUPLICATES=true"
         _s13d_files_html="<code>{SAMPLE}.dedup.bam</code> FINAL (tags MI, RX, OX)<br/><code>*_dedup.markdup_metrics.txt</code><br/><code>*_grouped.family_size_histogram.txt</code>, <code>*_dedup_umi_mqc.tsv</code>"
         _s13d_files_md='`{SAMPLE}.dedup.bam` FINAL (tags MI, RX, OX), `*_dedup.markdup_metrics.txt`, `*_grouped.family_size_histogram.txt`, `*_dedup_umi_mqc.tsv`'
         _s13d_tools_md="fgbio ${fgb_v} (GroupReadsByUmi, --umi-edits ${GROUP_EDITS}) + picard ${pic_v} (MarkDuplicates, DUPLEX_UMI=${_dup_flag})"
@@ -2610,11 +3063,23 @@ process_sample() {
 
     # --------------------------------------------------------------------------
     # STEP 01 -- Merge FASTQ lanes
-    # find_fastqs() is called UNCONDITIONALLY here so that R1_FILES/R2_FILES
-    # are always populated regardless of checkpoints. Step 06 auto-detect and
-    # any future step that inspects FASTQs depends on this.
+    # v2.0.15: the raw FASTQs are looked up only when something still reads them (raw_fastq_need():
+    # step 01 itself, the merged FASTQs of steps 02/03, or the step-06 UMI auto-detect), so R1_FILES /
+    # R2_FILES are populated exactly when step 01 or detect_umi_mode_for_sample() uses them.
+    # (v2.0.14 looked them up always: a finished run could not be extended, e.g. with --vcr, after
+    # the raw FASTQs had been moved away.)
     # --------------------------------------------------------------------------
-    find_fastqs "$SAMPLE"
+    raw_fastq_need "$SAMPLE"
+    if [[ -n "$_RAW_NEED_WHY" ]]; then
+        if [[ "$_RAW_NEED_REDO01" == true ]]; then
+            warn "[${SAMPLE}] ${_RAW_NEED_WHY}"
+            ckpt_clear "$SAMPLE" "01_merge_fastqs"
+        fi
+        find_fastqs "$SAMPLE" "$_RAW_NEED_WHY"
+    else
+        R1_FILES=(); R2_FILES=()
+        log "[${SAMPLE}] Raw FASTQs are not needed (step 01 is done and nothing after it reads them): lookup skipped"
+    fi
 
     step "[${SAMPLE}] Step 01 -- Merge FASTQ lanes"
     if ckpt_done "$SAMPLE" "01_merge_fastqs"; then log "Step 01 already done, skipping"
@@ -2634,9 +3099,17 @@ process_sample() {
     # --------------------------------------------------------------------------
     # STEPS 02 + 03 -- FastQC (raw) [bg] + Cutadapt [fg]
     # --------------------------------------------------------------------------
-    local need02=true need03=true
+    local need02=true need03=true skip02=false
     ckpt_done "$SAMPLE" "02_fastqc_raw" && need02=false || true
     ckpt_done "$SAMPLE" "03_cutadapt"   && need03=false || true
+    # v2.0.15: FastQC (raw) is QC only. If it is the only one of the two still open and the merged
+    # FASTQs it reads are gone (the raw FASTQs were moved away; raw_fastq_need() did not ask for them),
+    # skip it with a warning instead of failing the sample. Its checkpoint stays open: it runs when
+    # the FASTQs are back.
+    if [[ "$need02" == true && "$need03" == false ]] && { [[ ! -s "$MERGED_R1" ]] || [[ ! -s "$MERGED_R2" ]]; }; then
+        warn "[${SAMPLE}] Step 02 -- FastQC (raw) skipped: the raw FASTQs are not available (QC only, non-fatal; it runs when they are back)"
+        need02=false; skip02=true
+    fi
 
     if [[ "$DO_BG_QC" == true && "$need02" == true && "$need03" == true ]]; then
         step "[${SAMPLE}] Steps 02+03 -- FastQC raw [bg] + Cutadapt [fg]"
@@ -2669,6 +3142,7 @@ process_sample() {
             run_tool "FastQC (raw)" \
                 fastqc --quiet --threads 2 --outdir "$QC" "$MERGED_R1" "$MERGED_R2"
             ckpt_mark "$SAMPLE" "02_fastqc_raw"
+        elif [[ "$skip02" == true ]]; then log "[${SAMPLE}] Step 02 -- skipped (see the warning above)"
         else log "[${SAMPLE}] Step 02 -- already done"; fi
 
         if [[ "$need03" == true ]]; then
@@ -3777,7 +4251,7 @@ main() {
 
     log ""
     log "=== CONFIGURATION ==="
-    log "  Input dir              : ${INPUT_DIR}"
+    log "  Input dir              : ${INPUT_DIR}$( [[ "$INPUT_DIR_MISSING" == true ]] && printf '  (NOT FOUND: no sample needs its raw FASTQs)' )"
     log "  Output dir             : ${OUTPUT_DIR}"
     log "  Sample sheet           : ${SAMPLE_SHEET}"
     log "  Reference              : ${REFERENCE}"
@@ -3803,6 +4277,17 @@ main() {
     log "  UMI edits (--umi-edits): ${GROUP_EDITS}$( [[ "$PIPELINE_MODE" == "dedup" ]] && { (( GROUP_EDITS > 0 )) && printf "  (dedup: fgbio-grouped, ONE UMI per family, then picard)" || printf "  (dedup: exact UMI match, as v2.0.13)"; } || printf "  (consensus: fgbio GroupReadsByUmi --edits)" )"
     log "  Dedup strands          : ${DEDUP_STRANDS}  (dedup mode; collapse = picard DUPLEX_UMI=true)"
     log "  VCR BAM (step 23)      : ${DO_VCR}$( [[ "$DO_VCR" == true ]] && printf "  (drop=%s, min MAPQ=%s, keep full BAM=%s)" "$VCR_DROP" "$VCR_MIN_MAPQ" "$( [[ "$VCR_ONLY" == true ]] && echo no || echo yes )" )"
+    local _g13="off" _gvcr="off"
+    if   [[ "$PIPELINE_MODE" != "dedup" ]];     then _g13="n/a (consensus mode)"
+    elif (( GROUP_EDITS == 0 ));                then _g13="n/a (--umi-edits 0: exact UMI, as v2.0.13)"
+    elif [[ "$DEDUP_PROPER_PAIR" == true ]];    then _g13="ON: $(_pp_gate_text)"
+    fi
+    if   [[ "$DO_VCR" != true ]];               then _gvcr="n/a (no --vcr)"
+    elif [[ "$VCR_PROPER_PAIR" == true ]];      then _gvcr="ON: $(_pp_gate_text)"
+    fi
+    log "  Proper-pair gate 13D   : ${_g13}   (--dedup-proper-pair / --no-dedup-proper-pair)"
+    log "  Proper-pair gate VCR   : ${_gvcr}   (--vcr-proper-pair / --no-vcr-proper-pair)"
+    log "  Max insert (--max-insert): ${MAX_INSERT} bp$( (( MAX_INSERT == 0 )) && printf '  (0 = flag 0x2 only)' )"
     log "  Cleanup tmp (end)      : ${DO_CLEANUP}"
     log "  Cleanup intermediate   : ${DO_INTERMEDIATE_CLEANUP}"
     log "  Force re-run           : ${FORCE}"
@@ -3822,6 +4307,16 @@ main() {
 
     check_ram
     probe_modules
+
+    # v2.0.15: proper-pair gate. Check once, with the samtools module the samples will use, that
+    # '-f 2 -e tlen...' does what is intended (the -e filter expressions need samtools >= 1.12).
+    if [[ "$DO_VCR" == true && "$VCR_PROPER_PAIR" == true ]] \
+       || { [[ "$PIPELINE_MODE" == "dedup" ]] && (( GROUP_EDITS > 0 )) && [[ "$DEDUP_PROPER_PAIR" == true ]]; }; then
+        _LAST_TOOLSET=""; activate_tools samtools
+        pp_gate_selftest
+        { module purge 2>/dev/null || true; } >> "${LOGFILE:-/dev/null}" 2>&1
+        set -euo pipefail; _LAST_TOOLSET=""
+    fi
 
     # v2.0.14: UMI-tolerant duplicate marking. The awk helper is written and tested, and the
     # fgbio options are probed, ONCE here (parent shell); the sample subshells inherit them.
