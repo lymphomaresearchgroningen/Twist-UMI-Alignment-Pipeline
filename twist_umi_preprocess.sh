@@ -1,10 +1,157 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_preprocess.sh                                              v2.0.15
+# twist_umi_preprocess.sh                                              v2.0.16
 #
 # FASTQ (demultiplexed, PE150) -> consensus OR UMI-aware-deduplicated BAM
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
 # AUTHOR:   Nick Veltmaat
+#
+# CHANGES IN v2.0.16:
+#
+#   WHY  (IGV dumps of the MNVs that were left after re-running the same samples from scratch with v2.0.15)
+#     The proper-pair gate did what it was built for: the sites that were class C1 (mapped junk mate) are gone
+#     (KMT2D p69, ARID5B p30). But the v2.0.15 header said "most of the remaining ones are class C1", and that was
+#     true only for those two. The other sites:
+#       class C2 = PCR copies of ONE molecule with a ragged 5' end (every copy has its own soft-clip, 5-26 bp in the dumps):
+#         EP300 (1 UMI pair -> 8 families), CREBBP (3 UMI pairs -> 9 families), KMT2D p5 (1 UMI pair -> 6 families).
+#         picard MarkDuplicates and fgbio GroupReadsByUmi key a duplicate set on the UNCLIPPED 5' positions of BOTH
+#         reads plus the UMI, so every copy gets its own key and is counted as an independent molecule. The UMI is
+#         the same, so no UMI tolerance can merge them: the keys differ in the POSITIONS.
+#       not a duplicate problem: EBF1 (5 different UMI pairs = 5 independent molecules, in an A-stretch) and
+#         KMT2C (MAPQ 4-57, NM 3-6: mismapping).
+#       not decidable from the counts: MAP3K14.
+#
+#   FIX 1: END-TOLERANT DUPLICATE SWEEP, step 13E     --end-tolerance INT   (default 5 bp; 0 = off)
+#                                                     --no-end-sweep        (= --end-tolerance 0)
+#     Dedup mode with --umi-edits > 0 (the same condition as the proper-pair gate). After step 13D, on the final BAM:
+#     read pairs with the SAME canonical UMI pair on the same contig whose two unclipped 5' ends are BOTH within T
+#     bases of each other (single linkage: A-B and B-C merge A, B and C) are ONE molecule. The best pair is kept
+#     (highest MAPQ, then fewest clipped 5' bases, then the smallest read name); the others are removed with both
+#     mates. --dedup-strands collapse (default): the top and bottom strand of a duplex molecule share one key;
+#     keep: one key per strand.
+#     Counted but never merged: a mate on another contig, no MC tag, a pair that is not in FR orientation, an N in
+#     the UMI, and records that are secondary, supplementary, unmapped or flagged duplicate.
+#     How it runs: one pass over read 1 of every pair (the mate comes from PNEXT, flag 0x20 and the MC tag, so no
+#     queryname sort is needed) -> sort by UMI pair and ends -> a clustering pass writes the read names to remove ->
+#     a second pass writes the BAM without them. Everything is verified (samtools quickcheck, record counts from the
+#     indexes) BEFORE the final BAM is replaced. The un-swept BAM is kept as tmp/{SAMPLE}/{SAMPLE}.dedup.pre_endsweep.bam
+#     (removed by --cleanup-intermediate and --cleanup); an interrupted replacement is repaired on the next run.
+#     The checkpoint 13E_end_sweep stores the settings: the same settings = skipped; other settings = the un-swept BAM
+#     is put back first and the sweep is redone (the sample stops, with the ways out, when that BAM is gone).
+#     When the BAM changes, the post-final QC (steps 19-22), step 24 and the VCR step (23) are recomputed on it (their
+#     markers are cleared); the VCR BAM is made from the swept BAM and its marker records the sweep settings.
+#     QC: the MultiQC table {SAMPLE}_endsweep (Templates_scanned, Not_eligible, Merged_molecules, Templates_removed,
+#     Templates_removed_pct, Largest_merge, Clipped_5prime_pct_before, Templates_left) and the audit file
+#     qc/{SAMPLE}_endsweep_merged_molecules.tsv.gz (every merged molecule: key, ends, kept and removed read names).
+#     The flowchart shows steps 13E and 24.
+#     What it costs: a real molecule is lost when it starts within T bp (at both ends) of another real molecule that
+#     carries the SAME UMI pair: sensitivity only, never a false positive. Simulated for T = 5 with 1,024 UMI pairs,
+#     uniform fragment ends and cfDNA-like lengths: 0.4 % of the unique molecules at 1,000x, 1.4 % at 3,000x, 2.5 % at
+#     6,000x, 5.0 % at 12,000x of unique depth (about a third of that for FFPE-like lengths). T = 3 would cost 0.16 /
+#     0.57 / 1.02 / 2.07 %.
+#     Run time and memory: one scan, one sort (sort -S 1G, temporary files in tmp/) and one rewrite of the BAM. Timed on
+#     2 million synthetic read pairs (a 92 MB BAM, 4 threads requested, 2 cores): 43 s. A real BAM is much larger to read
+#     and to write, so expect minutes per sample; that was not measured at real scale.
+#
+#   FIX 2: TWO DIAGNOSTICS FOR THE NEXT IGV REPORT, step 24   (both modes; one read-only pass, never fatal)
+#     MultiQC table {SAMPLE}_final (bam_diag): MAPQ 0 / 1-19 / 20-59 / 60 as % of the primary reads, and the % of
+#     templates with a soft or hard clip of >= 3 bases at a 5' end (the fingerprint of class C2), measured on the final
+#     BAM; and a bar graph of the MAPQ classes (bam_mapq). The % clipped BEFORE the sweep is in {SAMPLE}_endsweep. A high
+#     clip % means class C2; reads with MAPQ 0-19 at a site mean mismapping (KMT2C-like). The sample names are
+#     stage-tagged ({SAMPLE}_final, {SAMPLE}_endsweep), never bare.
+#
+#   FIX 3: A STALE CHECKPOINT  (a v2.0.15 bug, found while reading the resume code)
+#     invalidate_post_dedup_checkpoints() did not clear 21_error_rate_post. When step 13D ran again (an output
+#     directory re-used with another --umi-edits, or a v2.0.13 directory) the old post-dedup error-rate result could
+#     stay in MultiQC next to the new BAM. The function now clears 13E_*, 19_* to 24_* and removes the old un-swept BAM.
+#
+#   WHY THE SWEEP (AND THE PROPER-PAIR GATE OF STEP 13D) EXIST IN DEDUP MODE ONLY
+#     Both modes build their families from the same key (the unclipped 5' positions of both reads + the UMI), so in both
+#     modes the copies of a molecule with ragged ends fall into separate families. What differs is what happens to a
+#     family afterwards:
+#     1. dedup mode: picard keeps ONE read pair per family, however small. A ragged copy is a family of its own and
+#        survives, so one molecule is counted several times and a variant gets support it should not have. That is the
+#        false-positive risk the sweep removes.
+#        consensus mode: a ragged copy is a family of one read on ONE strand. CallDuplexConsensusReads needs reads from
+#        BOTH strands (--min-reads "2 1 1"), so a lone copy gives no consensus read at all and is dropped. Ragged ends
+#        cost SENSITIVITY there (molecules are lost); they do not add support. Measured on synthetic data (see TESTS):
+#        195 molecules, each in its own 600 bp slot, through the SAME pipeline run in both modes (--umi-edits 1). Templates
+#        (read pairs; consensus pairs in consensus mode) left in the final BAM, assigned to molecules by position:
+#                       molecules   dedup v2.0.15   dedup v2.0.16   consensus
+#          clean              50            50              50           50
+#          ragged             50           208              56           17   (consensus: 15 of the 50 molecules left at all)
+#          readjunk           40           179              77            0
+#          wide               40           176             133           15   (15 of the 40)
+#        In dedup mode (v2.0.15) a ragged molecule is counted 4.2 times and a read-junk one 4.5 times. In consensus mode
+#        most of them are lost, and of the 15 ragged molecules that survive only 2 are counted twice. (The 15 'umierr'
+#        molecules have top-strand copies only, so they cannot form a duplex: 0 in consensus mode by construction.)
+#     2. A sweep is an exact selection of ORIGINAL read pairs. A consensus BAM holds computed sequences: merging families
+#        after the fact would mean rewriting the MI tags BEFORE CallDuplexConsensusReads (a new sort by MI, the /A and
+#        /B suffixes, a different duplex yield). That is another and riskier change, for a failure nobody has seen in
+#        consensus mode.
+#     3. Loosening the duplex requirement (--min-reads "1 1 0") would let the lone copies through, but it removes the
+#        duplex protection, which is the point of consensus mode.
+#     The proper-pair gate of step 13D is dedup-only for the same reason: a mapped junk mate (class C1) survives picard
+#     MarkDuplicates, whereas consensus mode filters it with --group-min-mapq (GroupReadsByUmi --min-map-q) and needs
+#     reads from both strands. What applies to BOTH modes: --umi-edits (consensus: fgbio GroupReadsByUmi --edits; dedup:
+#     the step 13D chain), the VCR gate and the VCR step (23), and the step-24 diagnostics (they only read the final BAM).
+#
+#   UNCHANGED ON PURPOSE
+#     Consensus mode and the --umi-edits 0 path (= v2.0.13): no sweep, no gate. --dedup-proper-pair, --vcr-proper-pair,
+#     --max-insert and --vcr-min-mapq keep their v2.0.15 defaults. MNVista is not touched.
+#     --no-end-sweep (or --end-tolerance 0) gives the v2.0.15 records again (tested, see TESTS).
+#
+#   KNOWN LIMITS
+#     - The sweep merges what is close: the two unclipped ends of a copy must BOTH lie within T bp of the other copy's.
+#       Copies that are further apart (wide jitter) stay apart: in the synthetic 'wide' kind 432 templates of 100
+#       molecules became 363, not 100. Where the junk belongs to the READ and the top and bottom strand therefore end
+#       0-17 bp apart, about one template per strand is left (synthetic 'readjunk' kind: 444 -> 175 templates for 100
+#       molecules). A larger T would merge more, and costs more (see the cost estimate above).
+#     - Copies whose UMI carries a sequencing error are not merged: the sweep needs the UMI pair to match exactly (step
+#       13D already merges UMIs within --umi-edits when the unclipped ends are identical). At 0.1 % error per base that
+#       is of the order of 1 % of the copies (an assumption, not measured).
+#     - Class B (both mates of one template counted by a read-based caller: count templates), independent molecules
+#       (EBF1) and mismapping (KMT2C) are not duplicate problems and stay. CREBBP goes from 9 families to 3, not to 1:
+#       three different UMI pairs look like three independent molecules.
+#     - T = 5 is a judgment call. The three dumped C2 sites need T >= 3; 5 is a margin, because the dumps are a sparse,
+#       hand-picked sample of the reads. Above 10 the run warns.
+#     - Nothing was tested on real BAMs: the tests use synthetic reads through the real tools and the read geometry
+#       dumped in the IGV report. Whether the sweep resolves a given site in your data can only be seen in your data:
+#       compare the {SAMPLE}_endsweep table and re-dump the sites.
+#     - Step 13E needs the FULL BAM: after --vcr-only it cannot run any more (use --no-end-sweep, or --force). A changed
+#       --end-tolerance or --dedup-strands needs the un-swept BAM, which --cleanup-intermediate and --cleanup delete:
+#       to compare tolerances, run once WITHOUT them (or use --force to recompute from the FASTQs).
+#
+#   TESTS  (samtools 1.17 and 1.19.2, mawk 1.3.4 and gawk 5.2.1, fgbio 2.2.1, picard 2.27.5, bwa 0.7.17; GATK is not
+#           installed in the test environment, so BQSR ran as a stub there; synthetic reads only)
+#     awk programs  : 144 checks on a hand-made SAM (every CIGAR operator, both strands, chains, a mate on another contig,
+#                     no MC tag, an N in the UMI, flagged records), on both awks
+#     the script    : 200 checks in three configurations (samtools 1.19.2 and 1.17, mawk and gawk): embedded awk = tested
+#                     source, start-up self-test, options, resume rules, an interrupted replacement, a missing BAM, cleanup,
+#                     a failing pipeline, step 24, the replay below; the 80 checks of v2.0.15 still pass
+#     replay of the read geometry dumped in the IGV report, families left at T = 0 / 3 / 5 / 8:
+#                        EP300    8 -> 8 / 1 / 1 / 1        KMT2D p5   6 -> 6 / 1 / 1 / 1
+#                        CREBBP   9 -> 9 / 3 / 3 / 3        EBF1       8 -> 8 / 6 / 5 / 5  (5 different UMI pairs)
+#                        KMT2C    4 -> 4 / 4 / 4 / 4
+#     end to end through the real tools (bwa, fgbio, picard, samtools): dedup mode, --umi-edits 1, --dedup-strands collapse,
+#     T = 5, 755 synthetic molecules = 2,089 templates; templates left per kind, v2.0.15 -> v2.0.16:
+#                  molecules   templates         with exactly 1 template per molecule
+#        clean           300     300 -> 300             300 -> 300
+#        ragged          200     833 -> 214               0 -> 186      (junk per fragment END, jitter +-3 bp per copy: the
+#                                                                         model of the three dumped C2 sites)
+#        readjunk        100     444 -> 175               0 -> 34       (junk per READ: top and bottom strand stay apart, a LIMIT)
+#        wide            100     432 -> 363               2 -> 2        (ends spread over ~24 bp: further apart than T, a LIMIT)
+#        umierr           15      40 -> 26                0 -> 4        (the copy with the UMI error is not merged, a LIMIT)
+#        twinN            20      20 -> 10               20 -> 10       (two REAL molecules, same UMI pair, ends 1-4 bp apart:
+#                                                                         one of each pair is lost = the documented cost)
+#        twinF            20      20 -> 20               20 -> 20       (same UMI pair, ends 9-14 bp apart: stay apart)
+#     981 of the 2,089 templates were removed. A second, independent implementation of the rule (Python, written from the
+#     documented rule, not from the awk) removes exactly the same 981 templates; every other record is the same line in
+#     the same order.
+#     --no-end-sweep: the records are identical to the v2.0.15 run of the same FASTQs. A finished v2.0.15 output directory
+#     resumed with v2.0.16 gives the same records as a fresh v2.0.16 run. The VCR BAM is made from the swept BAM.
+#     consensus mode: 164 consensus reads, the records of the final BAM and of the VCR BAM are identical in v2.0.15 and
+#     v2.0.16 (md5 of the records); the new step-24 tables appear in MultiQC and the flowchart (checked in MultiQC 1.35).
 #
 # CHANGES IN v2.0.15:
 #
@@ -565,6 +712,16 @@
 #   sbatch ... --mode dedup --error-rate \
 #     --known-sites /path/to/Homo_sapiens_assembly38.dbsnp138.vcf.gz
 #
+# QUICK START (v2.0.16: end-tolerant duplicate sweep, step 13E; on by default in dedup mode with --umi-edits > 0):
+#   sbatch ... --mode dedup --vcr                 (= --end-tolerance 5; the VCR BAM is made from the swept BAM)
+#   the v2.0.15 records again: --no-end-sweep     another tolerance: --end-tolerance 3   (0-50 bp; above 10 warns)
+#   A FINISHED v2.0.15 run is brought up to date by re-running the SAME command with the SAME --output-dir: step 13E
+#   runs once on the final BAM, then the post-final QC (19-22), step 24 and step 23 are recomputed on the swept BAM;
+#   nothing before 13E is repeated. It needs the full BAM: not after --vcr-only (use --no-end-sweep, or --force).
+#   To compare tolerances run once WITHOUT --cleanup and --cleanup-intermediate: the un-swept BAM then stays in
+#   tmp/{SAMPLE}/ and a changed --end-tolerance is redone from it in minutes. With them, only --force (all from FASTQ).
+#   Consensus mode and --umi-edits 0 are not changed (no sweep).
+#
 # QUICK START (v2.0.15: proper-pair gate on by default, in step 13D and in the VCR BAM):
 #   sbatch ... --mode dedup --vcr                 (= gate: flag 0x2 and |TLEN| <= --max-insert 1000)
 #   v2.0.14 filters again: --no-dedup-proper-pair --no-vcr-proper-pair
@@ -595,7 +752,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.15"
+readonly SCRIPT_VERSION="2.0.16"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
@@ -675,6 +832,16 @@ VCR_ONLY=false            # true = delete the full final BAM once the VCR BAM is
 DEDUP_PROPER_PAIR=true    # --dedup-proper-pair on|off : gate in step 13D (only when --umi-edits > 0)
 VCR_PROPER_PAIR=true      # --vcr-proper-pair  on|off : gate in step 23
 MAX_INSERT=1000           # --max-insert INT : also require |TLEN| <= INT bp (0 = flag 0x2 only)
+
+# -- End-tolerant duplicate sweep, step 13E (v2.0.16) ---------------------------
+# Templates with the same canonical UMI pair whose two unclipped 5' ends are both within END_TOLERANCE
+# bases are ONE molecule (dedup mode, only with --umi-edits > 0); the best template is kept.
+# Why: ragged 5' soft-clips give PCR copies of one molecule different duplicate keys (class C2).
+END_TOLERANCE=5           # --end-tolerance INT (bases); 0 = off (= the v2.0.15 records); --no-end-sweep = 0
+END_SWEEP_OPT_SEEN=false  # set by parse_args when --end-tolerance / --no-end-sweep was given (warning only)
+END_SWEEP_SCAN_AWK=""     # the three awk programs are written by write_end_sweep_awk() into {output-dir}/tmp
+END_SWEEP_CLUSTER_AWK=""
+END_SWEEP_APPLY_AWK=""
 
 # -- Required arguments --------------------------------------------------------
 INPUT_DIR=""
@@ -857,6 +1024,7 @@ ALIGNER  (v2.0.13)
 
 VARIANT-CALLING-READY BAM  (v2.0.13, optional step 23)
   --vcr               Also write {SAMPLE}.{mode}.vcr.bam from the final BAM
+                      (v2.0.16: in dedup mode the final BAM is the swept one, see END-TOLERANT SWEEP)
   --vcr-drop STR      supplementary | secondary | both  [default: ${VCR_DROP}]
                         bwa mem writes no secondary records without -a, so for this
                         pipeline 'secondary' removes nothing
@@ -887,6 +1055,37 @@ PROPER-PAIR GATE  (v2.0.15)
   --max-insert INT    Largest |template length| the gate keeps, in bp.  [default: ${MAX_INSERT}]
                       0 = test flag 0x2 only. Needed because picard MergeBamAlignment (step 09)
                       sets 0x2 for every same-contig FR pair, however far apart the mates are.
+
+END-TOLERANT DUPLICATE SWEEP  (v2.0.16, dedup mode, step 13E)
+  picard and fgbio call two read pairs copies of ONE molecule only when the unclipped 5' positions of BOTH
+  reads are identical. Variable 5' soft-clips (5-26 bp in the IGV dumps) move that position by a few bases
+  per copy, so the copies are not collapsed and one error is counted as several molecules (class C2).
+  Step 13E merges read pairs with the same UMI pair on the same contig whose two unclipped 5' ends are both
+  within T bases of each other (single linkage). The best pair (highest MAPQ, then fewest clipped 5' bases) is
+  kept, the others are removed with both mates. Runs on the finished 13D BAM, before all QC and the VCR step.
+  --end-tolerance INT  T in bp (0-50).  [default: ${END_TOLERANCE}]   0 = off.  Needs --mode dedup and --umi-edits > 0
+                      (--umi-edits 0 stays the v2.0.13 path, as with the proper-pair gate).
+                      5 was chosen with a margin: 3 already resolves the three dumped sites (EP300, CREBBP,
+                      KMT2D p5); above 10 bp the cost grows quickly.
+  --no-end-sweep      Same as --end-tolerance 0: the records of v2.0.15 (the last of the two options wins).
+  Cost: a real molecule is lost when it starts within T bp of another real molecule with the same UMI pair.
+  Simulated at T = 5: about 0.4 % of the unique molecules at 1,000x, 1.4 % at 3,000x, 5 % at 12,000x
+  (sensitivity only; no false positives are created). Counts: log, MultiQC table {SAMPLE}_endsweep and
+  {SAMPLE}_endsweep_merged_molecules.tsv.gz (every merged molecule: kept and removed read names).
+  NOT corrected: copies whose UMI carries an error (the UMI must match exactly here), class B (both mates of
+  one template counted by a read-based caller), mismapped reads (KMT2C-like), independent molecules with the same
+  fragment ends (EBF1-like). Consensus mode is not changed (see the v2.0.16 notes in the script header).
+  The un-swept BAM stays in tmp/{SAMPLE}/ until --cleanup-intermediate / --cleanup removes it. While it exists, a
+  re-run with another --end-tolerance (or --no-end-sweep) puts it back and sweeps again. To try other values,
+  run once WITHOUT --cleanup and --cleanup-intermediate. Without it: --force (recompute from the FASTQs).
+  Resume rules (checkpoint 13E_end_sweep stores the settings): same settings = skipped; a finished v2.0.15 run
+  re-run with this version gets only 13E, the post-final QC (19-22, 24) and the VCR BAM (23) recomputed.
+  --vcr-only deletes the full BAM, so a directory finished that way (for example by v2.0.15) cannot be swept
+  afterwards: step 13E stops and names the ways out (--no-end-sweep to keep the results as they are, or --force).
+
+FINAL-BAM DIAGNOSTICS  (v2.0.16, step 24, both modes)
+  One read-only pass over the final BAM: MAPQ classes of the primary mapped reads (bar graph) and the share of
+  templates with a soft/hard clip of >= 3 bases at a 5' end (table). MultiQC: {SAMPLE}_final. QC only, never fatal.
 
 MODULE OVERRIDES
   --mod-bwa/bwamem2/samtools/fastqc/cutadapt/picard/fgbio/gatk/multiqc/r STR
@@ -966,6 +1165,9 @@ parse_args() {
             --no-dedup-proper-pair)  DEDUP_PROPER_PAIR=false;     shift   ;;
             --no-vcr-proper-pair)    VCR_PROPER_PAIR=false;       shift   ;;
             --max-insert)            MAX_INSERT="$2";             shift 2 ;;
+            # v2.0.16 end-tolerant duplicate sweep (step 13E). The last of the two options wins.
+            --end-tolerance)         END_TOLERANCE="$2"; END_SWEEP_OPT_SEEN=true; shift 2 ;;
+            --no-end-sweep)          END_TOLERANCE=0;    END_SWEEP_OPT_SEEN=true; shift   ;;
             --parallel-samples)      PARALLEL_SAMPLES="$2";       shift 2 ;;
             --bg-qc)                 DO_BG_QC=true;               shift   ;;
             --cleanup)               DO_CLEANUP=true;             shift   ;;
@@ -1164,6 +1366,19 @@ validate_inputs() {
     fi
     if (( GROUP_EDITS > 2 )); then
         warn "--umi-edits ${GROUP_EDITS}: more than 2 mismatches in a 5+5 bp UMI pair starts to merge different molecules (see the v2.0.14 notes); 1 is the recommended value."
+    fi
+    # v2.0.16: end-tolerant duplicate sweep (step 13E)
+    [[ "$END_TOLERANCE" =~ ^[0-9]+$ ]] && (( END_TOLERANCE <= 50 )) \
+        || die "--end-tolerance must be an integer from 0 to 50, in bp (got: '${END_TOLERANCE}'); 0 = sweep off"
+    if (( END_TOLERANCE > 10 )); then
+        warn "--end-tolerance ${END_TOLERANCE}: above 10 bp the sweep starts to merge independent molecules that share a UMI pair and start close together (a sensitivity cost that grows with depth); the default is 5, 3 is the minimum that resolved the three dumped sites."
+    fi
+    if [[ "$END_SWEEP_OPT_SEEN" == true ]]; then
+        if   [[ "$PIPELINE_MODE" != "dedup" ]]; then
+            warn "--end-tolerance / --no-end-sweep have no effect in consensus mode (step 13E is dedup mode only)"
+        elif (( GROUP_EDITS == 0 )); then
+            warn "--end-tolerance / --no-end-sweep have no effect with --umi-edits 0 (the v2.0.13 path has no sweep, as it has no proper-pair gate)"
+        fi
     fi
 
     for vcf in "${KNOWN_SITES_LIST[@]+"${KNOWN_SITES_LIST[@]}"}"; do
@@ -1956,26 +2171,699 @@ dedup_step() {
 # ------------------------------------------------------------------------------
 # invalidate_post_dedup_checkpoints SAMPLE
 #   Called when step 13D (re)runs. Everything computed from the PREVIOUS final BAM is
-#   stale: the post-dedup QC (steps 19, 20, 22a-c) and the VCR step (23*). Normally there
-#   is nothing to clear. It matters when an output directory of v2.0.13 (or of a run with
-#   another --umi-edits) is re-used: 13D runs again, and without this the old QC files
-#   would stay in MultiQC next to the new BAM.
+#   stale: the sweep (13E), the post-dedup QC (steps 19, 20, 21, 22a-c), the diagnostics
+#   (24) and the VCR step (23*). Normally there is nothing to clear. It matters when an
+#   output directory of v2.0.13 (or of a run with another --umi-edits) is re-used: 13D runs
+#   again, and without this the old QC files would stay in MultiQC next to the new BAM.
+#   v2.0.16: 21_* (ErrorRateByReadPosition post) was missing from this list in v2.0.15, so
+#   a stale post error-rate result could survive a re-run of 13D; the sweep marker (13E_*),
+#   the diagnostics (24_*) and the un-swept copy of the old BAM belong here too.
 # ------------------------------------------------------------------------------
 invalidate_post_dedup_checkpoints() {
     local sample="$1" dir="${CHECKPOINT_BASE}/${1}" f n=0
-    for f in "${dir}"/19_*.done "${dir}"/20_*.done "${dir}"/22*.done "${dir}"/23*.done; do
+    for f in "${dir}"/13E_*.done "${dir}"/19_*.done "${dir}"/20_*.done "${dir}"/21_*.done "${dir}"/22*.done \
+             "${dir}"/23*.done "${dir}"/24_*.done; do
         [[ -e "$f" ]] || continue
         rm -f "$f"
         n=$(( n + 1 ))
     done
+    # the pre-sweep copy belongs to the old 13D output
+    rm -f "${OUTPUT_DIR}/tmp/${sample}/${sample}.dedup.pre_endsweep.bam" "${OUTPUT_DIR}/tmp/${sample}/${sample}.dedup.pre_endsweep.bai"
     if (( n > 0 )); then
-        warn "[${sample}] step 13D runs again: ${n} checkpoint(s) of the later steps (post-dedup QC, step 23) were cleared; they are recomputed on the new BAM"
+        warn "[${sample}] step 13D runs again: ${n} checkpoint(s) of the later steps (sweep 13E, post-dedup QC, 24, step 23) were cleared; they are recomputed on the new BAM"
     fi
     if [[ -e "${OUTPUT_DIR}/${sample}.dedup.vcr.bam" && "${DO_VCR}" != true ]]; then
         warn "[${sample}] ${sample}.dedup.vcr.bam from an earlier run is still in the output directory and does NOT match the new BAM (run with --vcr to rebuild it, or delete it)"
     fi
     return 0
 }
+
+# ==============================================================================
+# STEP 13E -- END-TOLERANT DUPLICATE SWEEP   [dedup mode, v2.0.16]
+#   end_sweep_step SAMPLE FINAL_BAM QC_DIR TMP_DIR THREADS
+#
+#   WHY: picard MarkDuplicates and fgbio GroupReadsByUmi call two read pairs copies of ONE molecule only when
+#   the UNCLIPPED 5' positions of BOTH reads are identical (and the UMIs agree). Variable 5' soft-clips (junction
+#   junk, 5-26 bp in the IGV dumps) shift that position by a few bases per copy, so PCR copies of one molecule
+#   end up in different families and every copy counts as an independent molecule (class C2).
+#   WHAT: templates with the same canonical UMI pair on the same contig whose two unclipped 5' ends are both
+#   within --end-tolerance bases (single linkage) are ONE molecule: the best template is kept (highest MAPQ,
+#   then fewest 5' clipped bases, then the smallest read name), the others are removed with both mates.
+#   --dedup-strands collapse: top and bottom strand of a molecule share a key; keep: one key per strand.
+#   Never touched (counted, never merged): mate on another contig, no MC tag, pairs that are not in FR orientation,
+#   an N in the UMI, records that are secondary, supplementary, unmapped or flagged duplicate.
+#   NOT corrected: copies whose UMI carries a sequencing error (the UMI must match exactly here; step 13D already
+#   merged UMIs within --umi-edits), and classes B / EBF1-like independent molecules / mismapping.
+#   COST: a real molecule is lost when it starts within T bp of another real molecule with the SAME UMI pair
+#   (sensitivity only, never a false positive). Simulated at T = 5 with 1,024 UMI pairs, uniform fragment ends and
+#   cfDNA-like lengths: 0.4 % of the unique molecules at 1,000x, 1.4 % at 3,000x, 2.5 % at 6,000x, 5.0 % at 12,000x
+#   (about a third of that for FFPE-like lengths; T = 3 would cost 0.16 / 0.57 / 1.02 / 2.07 %).
+#
+#   Pipeline (3 passes over the BAM, nothing written to the final BAM before everything was verified):
+#     1. samtools view -f 65 -F 3340 | awk scan | sort | awk cluster  ->  list of read names to remove
+#     2. samtools view -h | awk apply | samtools view -b               ->  partial BAM (+ index)
+#     3. verify (quickcheck, record counts from the indexes), then the BAM is replaced:
+#          {SAMPLE}.dedup.bam  ->  tmp/{SAMPLE}/{SAMPLE}.dedup.pre_endsweep.bam   (kept as the un-swept original;
+#                                  removed again by --cleanup-intermediate / --cleanup)
+#   Checkpoint 13E_end_sweep stores "<settings>|removed=<n>". Same settings: skipped. Other settings: the un-swept
+#   BAM is put back first, so a sweep never runs on an already swept BAM. If it is gone the sample stops and
+#   spells out the ways out. An interrupted replacement is repaired on the next run.
+#   QC: {SAMPLE}_endsweep_mqc.tsv (MultiQC, sample name {SAMPLE}_endsweep),
+#       {SAMPLE}_endsweep_merged_molecules.tsv.gz (every merged molecule: key, ends, kept and removed names)
+#   Everything the sweep removed was a read pair that picard/fgbio had left in the BAM: --no-end-sweep (or
+#   --end-tolerance 0) gives the v2.0.15 records again.
+# ==============================================================================
+write_end_sweep_awk() {
+    END_SWEEP_SCAN_AWK="${OUTPUT_DIR}/tmp/end_sweep_scan.awk"
+    END_SWEEP_CLUSTER_AWK="${OUTPUT_DIR}/tmp/end_sweep_cluster.awk"
+    END_SWEEP_APPLY_AWK="${OUTPUT_DIR}/tmp/end_sweep_apply.awk"
+    cat > "${END_SWEEP_SCAN_AWK}" <<'END_SWEEP_SCAN_AWK_EOF'
+# end_sweep_scan.awk -- read-1 scan of a BAM (SAM text, header allowed), step 13E and the final-BAM diagnostics.
+#
+# A template is represented by its READ 1 record alone: the mate's position, strand and CIGAR are taken from
+# PNEXT, flag 0x20 and the MC tag, so no mate lookup (and no queryname sort) is needed.
+#
+#   -v mode=emit    one tab-separated line per eligible template, for sort + end_sweep_cluster.awk:
+#                       key  chrom  L  R  mapq_sum  clip5  qname
+#                   key    the molecule: the UMI of the LEFT read, "-", the UMI of the RIGHT read
+#                          (--dedup-strands collapse: top and bottom strand of one duplex molecule give the same key), or
+#                          RX|F / RX|R (--dedup-strands keep: one key per strand)
+#                   L, R   unclipped 5' position of the left (+ strand) and of the right (- strand) read
+#                   mapq_sum  MAPQ of read 1 + MQ (MAPQ of the mate; read 1's own MAPQ when MQ is missing)
+#                   clip5  soft/hard-clipped bases at the 5' ends of read 1 + mate
+#   -v mode=diag    counts only (final-BAM diagnostics): MAPQ bins of all primary mapped reads and the share of
+#                   templates with a 5' clip of at least -v clipmin bases on at least one read
+#   -v strands=collapse|keep   (emit only; default collapse)
+#   -v clipmin=N               5' clip length that counts as "clipped" (default 3)
+#   -v stats=FILE              key<TAB>value lines, written at the end
+#
+# Not eligible (counted, never merged): mate on another contig, no MC tag, same-strand pair or RF ("outie") pair,
+# RX that is not [ACGT]+-[ACGT]+ (an N in the UMI included), a CIGAR without reference bases, records that are
+# secondary, supplementary, unmapped, flagged duplicate, or whose mate is unmapped.
+# Only POSIX awk features are used (mawk, gawk, busybox, one-true-awk).
+function cig_parse(s,   len, op, first) {
+    CLC = 0; CTC = 0; CRS = 0; first = 1
+    while (s != "" && match(s, /^[0-9]+[MIDNSHP=X]/)) {
+        len = substr(s, 1, RLENGTH - 1) + 0
+        op  = substr(s, RLENGTH, 1)
+        s   = substr(s, RLENGTH + 1)
+        if (op == "S" || op == "H") {
+            if (first) CLC += len; else CTC += len
+        } else {
+            first = 0
+            if (op == "M" || op == "D" || op == "N" || op == "=" || op == "X") CRS += len
+        }
+    }
+}
+BEGIN {
+    FS = "\t"; OFS = "\t"
+    if (mode == "") mode = "emit"
+    if (clipmin == "") clipmin = 3
+    if (strands == "") strands = "collapse"
+}
+/^@/ { next }
+{
+    fl = $2 + 0
+    # primary, mapped records only (flag 0x4, 0x100, 0x800 all clear)
+    if (int(fl / 4) % 2 == 1 || int(fl / 256) % 2 == 1 || int(fl / 2048) % 2 == 1) next
+    if (mode == "diag") {
+        n_reads++
+        q = $5 + 0
+        if (q == 0) b0++; else if (q < 20) b1++; else if (q < 60) b2++; else b3++
+    }
+    if (int(fl / 1) % 2 == 0 || int(fl / 64) % 2 == 0) next       # paired and first in pair
+    if (int(fl / 8) % 2 == 1 || int(fl / 1024) % 2 == 1) next     # mate unmapped / flagged duplicate
+    n_r1++
+    rx = ""; mc = ""; mq = ""
+    for (i = 12; i <= NF; i++) {
+        t = substr($i, 1, 5)
+        if (t == "RX:Z:") rx = substr($i, 6)
+        else if (t == "MC:Z:") mc = substr($i, 6)
+        else if (t == "MQ:i:") mq = substr($i, 6) + 0
+    }
+    if ($7 != "=" && $7 != $3) { n_skip_contig++; next }
+    if (mc == "" || mc == "*")  { n_skip_nomc++; next }
+    cig_parse($6); if (CRS == 0) { n_skip_cigar++; next }
+    o_lc = CLC; o_tc = CTC; o_rs = CRS
+    cig_parse(mc); if (CRS == 0) { n_skip_cigar++; next }
+    m_lc = CLC; m_tc = CTC; m_rs = CRS
+    o_rev = int(fl / 16) % 2; m_rev = int(fl / 32) % 2
+    if (o_rev == m_rev) { n_skip_orient++; next }
+    pos = $4 + 0; mpos = $8 + 0
+    if (o_rev == 0) { o5 = pos - o_lc;            o5c = o_lc } else { o5 = pos + o_rs - 1 + o_tc;   o5c = o_tc }
+    if (m_rev == 0) { m5 = mpos - m_lc;           m5c = m_lc } else { m5 = mpos + m_rs - 1 + m_tc;  m5c = m_tc }
+    if (o_rev == 0) { L = o5; R = m5 } else { L = m5; R = o5 }
+    if (R <= L) { n_skip_orient++; next }
+    n_templ++
+    if (o5c >= clipmin || m5c >= clipmin) n_clip++
+    if (mode == "diag") next
+    if (rx !~ /^[ACGT]+-[ACGT]+$/) { n_skip_umi++; next }
+    p = index(rx, "-"); a = substr(rx, 1, p - 1); b = substr(rx, p + 1)
+    if (strands == "keep") key = rx "|" (o_rev ? "R" : "F")
+    else                   key = (o_rev ? b "-" a : a "-" b)
+    ms = $5 + (mq != "" ? mq : $5)
+    n_elig++
+    print key, $3, L, R, ms, o5c + m5c, $1
+}
+END {
+    if (stats != "") {
+        printf "mode\t%s\nprimary_reads\t%d\nmapq_0\t%d\nmapq_1_19\t%d\nmapq_20_59\t%d\nmapq_60\t%d\n", mode, n_reads, b0, b1, b2, b3 > stats
+        printf "r1_templates\t%d\ntemplates\t%d\ntemplates_clip5\t%d\neligible\t%d\n", n_r1, n_templ, n_clip, n_elig >> stats
+        printf "skip_contig\t%d\nskip_nomc\t%d\nskip_cigar\t%d\nskip_orient\t%d\nskip_umi\t%d\n", n_skip_contig, n_skip_nomc, n_skip_cigar, n_skip_orient, n_skip_umi >> stats
+        close(stats)
+    }
+}
+END_SWEEP_SCAN_AWK_EOF
+    cat > "${END_SWEEP_CLUSTER_AWK}" <<'END_SWEEP_CLUSTER_AWK_EOF'
+# end_sweep_cluster.awk -- step 13E, stage 2: merge templates whose 5' ends are a few bases apart.
+#
+# Input : the lines of end_sweep_scan.awk (mode=emit), SORTED with  LC_ALL=C sort -t TAB -k1,1 -k2,2 -k3,3n -k4,4n
+#         i.e. by key (= molecule UMI), chromosome, L, R.   Fields: key chrom L R mapq_sum clip5 qname
+# Rule  : two templates with the same key and the same chromosome are ONE molecule when |L1-L2| <= T AND |R1-R2| <= T
+#         (T = -v T=N, bases). Single linkage: a chain of templates, each within T of the next, is one molecule.
+#         Why: picard and fgbio call two pairs copies of one molecule only when the unclipped 5' positions of BOTH reads
+#         are identical, so PCR copies whose 5' ends are ragged (variable soft-clipped junk) are counted as separate
+#         molecules.
+# Keeps : ONE template per molecule: highest mapq_sum, then the fewest clipped 5' bases, then the smallest read name
+#         (deterministic).  Every other template of the cluster is written to -v drop=FILE (one read name per line).
+# Also  : -v audit=FILE   one line per merged molecule:
+#                         key chrom L_min-L_max R_min-R_max size kept_name dropped_name,dropped_name,...
+#         -v stats=FILE   key<TAB>value lines: templates, molecules, merged, removed, largest
+# Only POSIX awk features are used. Run it with LC_ALL=C (read names are compared as strings).
+function find(x,   r, y) {
+    r = x
+    while (par[r] != r) r = par[r]
+    while (par[x] != r) { y = par[x]; par[x] = r; x = y }
+    return r
+}
+function better(i, j) {
+    if (S[i] != S[j]) return S[i] > S[j]
+    if (C[i] != C[j]) return C[i] < C[j]
+    return (Q[i] "") < (Q[j] "")
+}
+function flush(   i, r) {
+    if (n == 0) return
+    for (i = 1; i <= n; i++) {
+        r = find(i)
+        if (!(r in sz)) { sz[r] = 0; rep[r] = i; first[r] = i; lmin[r] = L[i]; lmax[r] = L[i]; rmin[r] = R[i]; rmax[r] = R[i] }
+        sz[r]++
+        if (better(i, rep[r])) rep[r] = i
+        if (L[i] < lmin[r]) lmin[r] = L[i]
+        if (L[i] > lmax[r]) lmax[r] = L[i]
+        if (R[i] < rmin[r]) rmin[r] = R[i]
+        if (R[i] > rmax[r]) rmax[r] = R[i]
+    }
+    for (i = 1; i <= n; i++) {
+        r = find(i)
+        if (rep[r] != i) {
+            print Q[i] > drop
+            dl[r] = (dl[r] == "" ? Q[i] : dl[r] "," Q[i])
+        }
+    }
+    for (i = 1; i <= n; i++) {
+        r = find(i)
+        if (first[r] == i) {
+            n_mol++
+            if (sz[r] > 1) {
+                n_merged++; n_removed += sz[r] - 1
+                if (sz[r] > largest) largest = sz[r]
+                if (audit != "") print gkey, gchrom, lmin[r] "-" lmax[r], rmin[r] "-" rmax[r], sz[r], Q[rep[r]], dl[r] > audit
+            }
+        }
+    }
+    n_templ += n
+    n = 0
+    split("", par); split("", L); split("", R); split("", S); split("", C); split("", Q)
+    split("", sz); split("", rep); split("", first); split("", dl)
+    split("", lmin); split("", lmax); split("", rmin); split("", rmax)
+}
+BEGIN {
+    FS = "\t"; OFS = "\t"
+    if (T == "") T = 5
+    T = T + 0
+    printf "" > drop                       # the file exists even when nothing is dropped
+    if (audit != "") printf "#key\tchrom\tL_range\tR_range\tsize\tkept\tdropped\n" > audit
+    n = 0; cur = "\001"
+}
+{
+    g = $1 "\t" $2
+    if (g != cur) { flush(); cur = g; gkey = $1; gchrom = $2 }
+    n++
+    L[n] = $3 + 0; R[n] = $4 + 0; S[n] = $5 + 0; C[n] = $6 + 0; Q[n] = $7; par[n] = n
+    for (j = n - 1; j >= 1; j--) {
+        if (L[n] - L[j] > T) break          # sorted by L: nothing further back can be within T
+        d = R[n] - R[j]; if (d < 0) d = -d
+        if (d <= T) {
+            a = find(n); b = find(j)
+            if (a != b) par[a] = b
+        }
+    }
+}
+END {
+    flush()
+    close(drop)
+    if (audit != "") close(audit)
+    if (stats != "") {
+        printf "templates\t%d\nmolecules\t%d\nmerged\t%d\nremoved\t%d\nlargest\t%d\n", n_templ, n_mol, n_merged, n_removed, largest > stats
+        close(stats)
+    }
+}
+END_SWEEP_CLUSTER_AWK_EOF
+    cat > "${END_SWEEP_APPLY_AWK}" <<'END_SWEEP_APPLY_AWK_EOF'
+# end_sweep_apply.awk -- step 13E, stage 3: write the BAM again (as SAM text) without the dropped templates.
+#
+# Input : SAM text WITH header (samtools view -h). Records whose read name is in -v drop=FILE (one name per line,
+#         from end_sweep_cluster.awk) are left out: BOTH mates and any secondary/supplementary record of that name.
+#         Header lines and all other records pass through byte for byte.
+# Stats : -v stats=FILE  records_kept / records_removed
+# Only POSIX awk features are used.
+BEGIN {
+    while ((getline line < drop) > 0) D[line] = 1
+    close(drop)
+}
+/^@/ { print; next }
+{
+    p = index($0, "\t")
+    if (p > 0 && (substr($0, 1, p - 1) in D)) { n_removed++; next }
+    n_kept++
+    print
+}
+END {
+    if (stats != "") {
+        printf "records_kept\t%d\nrecords_removed\t%d\n", n_kept, n_removed > stats
+        close(stats)
+    }
+}
+END_SWEEP_APPLY_AWK_EOF
+    [[ -s "${END_SWEEP_SCAN_AWK}" && -s "${END_SWEEP_CLUSTER_AWK}" && -s "${END_SWEEP_APPLY_AWK}" ]] \
+        || die "Could not write the step-13E awk programs to ${OUTPUT_DIR}/tmp"
+}
+
+# sort for the scan output: molecule key, contig, left end, right end (numeric). One definition for the sweep
+# and its self-test, so a sort that lacks -S / --parallel stops the run at start-up, not in the middle of a sample.
+_sweep_sort() {
+    LC_ALL=C sort -T "$1" -S 1G --parallel=2 -t $'\t' -k1,1 -k2,2 -k3,3n -k4,4n
+}
+
+# Self-test with the awk and sort of THIS node (mawk, gawk, busybox ... differ in corner cases), once at start-up.
+# 14 hand-made read pairs: one molecule with four ragged copies (both strands), a far end, a UMI one edit away,
+# a pair without an MC tag, and a chain of four copies each 4 bp from the next.
+end_sweep_selftest() {
+    local w="${OUTPUT_DIR}/tmp/end_sweep_selftest" got want
+    rm -rf "$w"; mkdir -p "$w"
+    _sw_row() { local IFS=$'\t'; printf '%s\n' "$*"; }
+    # _sw_t NAME FLAG1 POS1 CIGAR1 FLAG2 POS2 CIGAR2 RX [nomc]   (read 1, read 2)
+    _sw_t() {
+        local mc1="MC:Z:$7"; [[ "${9:-}" == nomc ]] && mc1="XC:Z:none"
+        _sw_row "$1" "$2" chr1 "$3" 60 "$4" = "$6" 0 '*' '*' "RX:Z:$8" "$mc1" 'MQ:i:60'
+        _sw_row "$1" "$5" chr1 "$6" 60 "$7" = "$3" 0 '*' '*' "RX:Z:$8" "MC:Z:$4" 'MQ:i:60'
+    }
+    {
+        _sw_row '@HD' 'VN:1.6' 'SO:unsorted'
+        _sw_row '@SQ' 'SN:chr1' 'LN:100000'
+        _sw_t t1  99 1000 100M 147 1101 100M   AAACCC-GGGTTT
+        _sw_t t2  99 1009 6S94M 147 1101 100M  AAACCC-GGGTTT
+        _sw_t t3  99 1000 100M 147 1105 98M2S  AAACCC-GGGTTT
+        _sw_t t4  83 1102 99M1S 163 1002 100M  GGGTTT-AAACCC
+        _sw_t t5  99 3000 100M 147 3201 100M   CCCAAA-TTTGGG
+        _sw_t t5a 99 3000 100M 147 3211 100M   CCCAAA-TTTGGG
+        _sw_t t6  99 5000 100M 147 5101 100M   ACGTAC-GTACGT
+        _sw_t t7  99 5000 100M 147 5101 100M   ACGTAC-GTACGA
+        _sw_t t8  99 9000 100M 147 9101 100M   GATTAC-ACATTA
+        _sw_t t9  99 9000 100M 147 9101 100M   GATTAC-ACATTA nomc
+        _sw_t t10 99 13000 100M 147 13201 100M GCGCGC-ATATAT
+        _sw_t t11 99 13004 100M 147 13201 100M GCGCGC-ATATAT
+        _sw_t t12 99 13008 100M 147 13201 100M GCGCGC-ATATAT
+        _sw_t t13 99 13012 100M 147 13201 100M GCGCGC-ATATAT
+    } > "${w}/in.sam"
+    local strands names
+    for strands in collapse keep; do
+        if ! { awk -f "${END_SWEEP_SCAN_AWK}" -v mode=emit -v strands="${strands}" -v stats="${w}/scan.stats" "${w}/in.sam" \
+                 | _sweep_sort "$w" \
+                 | LC_ALL=C awk -f "${END_SWEEP_CLUSTER_AWK}" -v T=5 -v drop="${w}/drop_${strands}.txt" \
+                        -v audit="${w}/audit_${strands}.tsv" -v stats="${w}/cluster_${strands}.stats"; } 2>> "${LOGFILE}"
+        then
+            die "end_sweep self-test: the scan | sort | cluster pipeline failed (strands=${strands}; awk = $(command -v awk), sort = $(command -v sort)); see ${LOGFILE}"
+        fi
+        names="$(tr -s ' \n' '\n\n' < "${w}/drop_${strands}.txt" | grep -v '^$' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//' || true)"
+        if [[ "$strands" == "collapse" ]]; then want="t11 t12 t13 t2 t3 t4"; else want="t11 t12 t13 t2 t3"; fi
+        [[ "$names" == "$want" ]] \
+            || die "end_sweep self-test failed (strands=${strands}): removed [${names}], expected [${want}]; awk = $(command -v awk)"
+    done
+    [[ "$(_kv "${w}/cluster_collapse.stats" removed)" == "6" && "$(_kv "${w}/cluster_collapse.stats" molecules)" == "7" \
+       && "$(_kv "${w}/scan.stats" eligible)" == "13" && "$(_kv "${w}/scan.stats" skip_nomc)" == "1" ]] \
+        || die "end_sweep self-test failed (statistics); awk = $(command -v awk)"
+    # apply: both mates of every removed template go, header and the rest stay
+    awk -f "${END_SWEEP_APPLY_AWK}" -v drop="${w}/drop_collapse.txt" -v stats="${w}/apply.stats" "${w}/in.sam" > "${w}/out.sam" 2>> "${LOGFILE}" \
+        || die "end_sweep self-test: the apply program failed; awk = $(command -v awk)"
+    [[ "$(_kv "${w}/apply.stats" records_removed)" == "12" && "$(_kv "${w}/apply.stats" records_kept)" == "16" \
+       && "$(grep -c '^@' "${w}/out.sam" || true)" == "2" && "$(grep -c '^t11' "${w}/out.sam" || true)" == "0" ]] \
+        || die "end_sweep self-test failed (apply); awk = $(command -v awk)"
+    # diagnostics mode: counts only, nothing on stdout
+    got="$(awk -f "${END_SWEEP_SCAN_AWK}" -v mode=diag -v clipmin=3 -v stats="${w}/diag.stats" "${w}/in.sam" | wc -c | tr -d ' ')"
+    [[ "$got" == "0" && "$(_kv "${w}/diag.stats" primary_reads)" == "28" && "$(_kv "${w}/diag.stats" templates_clip5)" == "1" ]] \
+        || die "end_sweep self-test failed (diagnostics mode); awk = $(command -v awk)"
+    rm -rf "$w"
+    log "End-tolerance sweep self-test passed (awk: $(command -v awk); sort: $(sort --version 2>/dev/null | head -n 1))"
+}
+
+# ---- settings, state helpers ---------------------------------------------------------------------------------
+# the sweep runs only in dedup mode with the UMI-tolerant path (--umi-edits > 0, like the proper-pair gate) and T > 0
+_endsweep_on() { [[ "$PIPELINE_MODE" == "dedup" ]] && (( GROUP_EDITS > 0 )) && (( END_TOLERANCE > 0 )); }
+_endsweep_off_reason() {
+    if   [[ "$PIPELINE_MODE" != "dedup" ]]; then printf '%s' 'consensus mode'
+    elif (( GROUP_EDITS == 0 ));            then printf '%s' '--umi-edits 0 = the v2.0.13 path'
+    else                                         printf '%s' '--no-end-sweep / --end-tolerance 0'; fi
+}
+# the settings the BAM depends on; stored in the 13E_end_sweep marker. If you add a setting that changes which
+# templates are removed, add it here (and bump 'endsweep-v1').
+_endsweep_signature() {
+    if _endsweep_on; then printf 'endsweep-v1 T=%s strands=%s' "$END_TOLERANCE" "$DEDUP_STRANDS"
+    else printf 'endsweep-v1 off'; fi
+}
+# _kv FILE KEY : value of a key<TAB>value statistics line ("" when missing); _kvn: the same, 0 unless it is a number
+_kv()  { awk -F'\t' -v k="$2" '$1==k{print $2; exit}' "$1" 2>/dev/null || true; }
+_kvn() { local v; v="$(_kv "$1" "$2")"; [[ "$v" =~ ^[0-9]+$ ]] || v=0; printf '%s' "$v"; }
+# number of records of a BAM, from its index (no pass over the data); "" when it cannot be read
+_bam_total_records() { samtools idxstats "$1" 2>> "${LOGFILE}" | awk '{s+=$3+$4} END{printf "%d", s}' || true; }
+# index of the BAM that was put back from the pre-sweep copy (normally its picard index came back with it)
+#   _ensure_index SAMPLE BAM BAI THREADS
+_ensure_index() {
+    [[ -s "$3" ]] && return 0
+    log "  -> samtools index (no index came back with the un-swept BAM)"
+    samtools index -@ "$4" "$2" "$3" >> "${LOGFILE}" 2>&1 || die "[$1] Step 13E: samtools index of ${2##*/} failed"
+}
+
+# The final BAM changed (or is about to): everything computed from the previous one is stale: post-final QC (19, 20,
+# 21, 22a-c), the diagnostics (24) and the VCR BAM (23*). Step 13E has its own marker, handled by the step itself.
+invalidate_post_sweep_checkpoints() {
+    local sample="$1" dir="${CHECKPOINT_BASE}/${1}" f n=0
+    for f in "${dir}"/19_*.done "${dir}"/20_*.done "${dir}"/21_*.done "${dir}"/22*.done "${dir}"/23*.done "${dir}"/24_*.done; do
+        [[ -e "$f" ]] || continue
+        rm -f "$f"
+        n=$(( n + 1 ))
+    done
+    if (( n > 0 )); then
+        warn "[${sample}] the final BAM changed: ${n} checkpoint(s) of the later steps (post-final QC, 24, 23) were cleared; they are recomputed on the new BAM"
+    fi
+    if [[ -e "${OUTPUT_DIR}/${sample}.dedup.vcr.bam" && "${DO_VCR}" != true ]]; then
+        warn "[${sample}] ${sample}.dedup.vcr.bam from an earlier run is still in the output directory and does NOT match the new BAM (run with --vcr to rebuild it, or delete it)"
+    fi
+    return 0
+}
+
+# Log + MultiQC table of one sweep (non-fatal). Reads the statistics files of end_sweep_step.
+#   end_sweep_report SAMPLE QC TMP
+end_sweep_report() {
+    local sample="$1" qc="$2" tmp="$3"
+    local ss="${tmp}/${sample}_endsweep_scan.stats" cs="${tmp}/${sample}_endsweep_cluster.stats"
+    local n_r1 n_templ n_clip n_elig n_mol n_merged n_rm largest s_contig s_nomc s_cigar s_orient s_umi n_skip n_left
+    local pct_rm="NA" pct_clip="NA"
+    n_r1="$(_kvn "$ss" r1_templates)";  n_templ="$(_kvn "$ss" templates)";  n_clip="$(_kvn "$ss" templates_clip5)"
+    n_elig="$(_kvn "$ss" eligible)";    n_mol="$(_kvn "$cs" molecules)";    n_merged="$(_kvn "$cs" merged)"
+    n_rm="$(_kvn "$cs" removed)";       largest="$(_kvn "$cs" largest)"
+    s_contig="$(_kvn "$ss" skip_contig)"; s_nomc="$(_kvn "$ss" skip_nomc)"; s_cigar="$(_kvn "$ss" skip_cigar)"
+    s_orient="$(_kvn "$ss" skip_orient)"; s_umi="$(_kvn "$ss" skip_umi)"
+    n_skip=$(( n_r1 - n_elig )); (( n_skip < 0 )) && n_skip=0
+    n_left=$(( n_r1 - n_rm ));   (( n_left < 0 )) && n_left=0
+    if (( n_r1 > 0 ));    then pct_rm="$(awk -v a="$n_rm" -v b="$n_r1" 'BEGIN{printf "%.2f", 100*a/b}')"; fi
+    if (( n_templ > 0 )); then pct_clip="$(awk -v a="$n_clip" -v b="$n_templ" 'BEGIN{printf "%.2f", 100*a/b}')"; fi
+    log "  [${sample}] End-tolerant duplicate sweep  (T = ${END_TOLERANCE} bp, strands = ${DEDUP_STRANDS})"
+    log "      templates scanned (read 1 of primary mapped pairs) : ${n_r1}"
+    log "      not eligible, never merged                         : ${n_skip}   (mate on another contig ${s_contig}, no MC tag ${s_nomc}, odd orientation ${s_orient}, N in UMI / no UMI ${s_umi}, no reference bases ${s_cigar})"
+    log "      molecules (templates after merging)                : ${n_mol} of ${n_elig} eligible templates"
+    log "      merged molecules (>= 2 templates), largest         : ${n_merged}, ${largest} templates"
+    log "      templates removed (both mates)                     : ${n_rm}   (${pct_rm} % of the templates scanned)"
+    log "      templates left                                     : ${n_left}"
+    log "      templates with a 5' clip >= 3 bp, before the sweep : ${n_clip} of ${n_templ}   (${pct_clip} %)"
+    if (( n_r1 > 0 && n_elig * 10 < n_r1 * 9 )); then
+        warn "[${sample}] step 13E: only ${n_elig} of ${n_r1} templates were eligible (less than 90 %). Is the MC tag missing, or are many mates on other contigs? The sweep can only merge eligible templates."
+    fi
+    {
+        printf '# id: "end_sweep"\n'
+        printf '# section_name: "End-tolerant duplicate sweep (step 13E)"\n'
+        printf '# description: "Read pairs with the same UMI pair whose two unclipped 5-prime ends are all within End_tolerance_bp of each other (single linkage, --dedup-strands %s) are ONE molecule; the best pair is kept and the others are removed with both mates. They are PCR copies that picard and fgbio had left as separate molecules because variable 5-prime soft-clips shifted their duplicate key. Not_eligible (never merged) = mate on another contig, no MC tag, odd orientation, N in the UMI. Clipped_5prime_pct_before = templates with a clip of at least 3 bases at a 5-prime end, before the sweep. Sample name = {SAMPLE}_endsweep."\n' "$DEDUP_STRANDS"
+        printf '# plot_type: "table"\n'
+        printf 'Sample\tEnd_tolerance_bp\tTemplates_scanned\tNot_eligible\tMerged_molecules\tTemplates_removed\tTemplates_removed_pct\tLargest_merge\tClipped_5prime_pct_before\tTemplates_left\n'
+        printf '%s_endsweep\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$sample" "$END_TOLERANCE" "$n_r1" "$n_skip" "$n_merged" "$n_rm" "$pct_rm" "$largest" "$pct_clip" "$n_left"
+    } > "${qc}/${sample}_endsweep_mqc.tsv" || warn "[${sample}] could not write ${qc}/${sample}_endsweep_mqc.tsv (non-fatal)"
+    return 0
+}
+
+end_sweep_step() {
+    local SAMPLE="$1" FINAL_BAM="$2" QC="$3" TMP="$4" THREADS="$5"
+    local FINAL_BAI="${FINAL_BAM%.bam}.bai"
+    local PRE_BAM="${TMP}/${SAMPLE}.dedup.pre_endsweep.bam" PRE_BAI="${TMP}/${SAMPLE}.dedup.pre_endsweep.bai"
+    local scan_stats="${TMP}/${SAMPLE}_endsweep_scan.stats" cl_stats="${TMP}/${SAMPLE}_endsweep_cluster.stats"
+    local ap_stats="${TMP}/${SAMPLE}_endsweep_apply.stats"
+    local drop="${TMP}/${SAMPLE}_endsweep_drop.txt" audit="${TMP}/${SAMPLE}_endsweep_audit.tsv"
+    local partial="${TMP}/${SAMPLE}.endsweep.partial.bam" partial_bai="${TMP}/${SAMPLE}.endsweep.partial.bai"
+    local want have="" have_removed="" marker="" note="" need_restore=false why=""
+    local vthreads=$(( THREADS < 4 ? THREADS : 4 ))
+    local -a ps=()
+    want="$(_endsweep_signature)"
+
+    step "[${SAMPLE}] Step 13E -- end-tolerant duplicate sweep"
+    activate_tools samtools
+
+    # (1) an earlier run died while the BAM was being replaced: PRE_BAM is the un-swept original, the BAM in place
+    #     may be half-way. Put the original back and start again (the sweep always starts from the un-swept BAM).
+    if ! _ckpt_exists "$SAMPLE" "13E_end_sweep" && [[ -s "$PRE_BAM" ]]; then
+        warn "[${SAMPLE}] Step 13E: ${PRE_BAM##*/} exists but the step is not marked done: an earlier sweep was interrupted while the BAM was being replaced. The un-swept BAM is put back and the step starts again."
+        mv -f "$PRE_BAM" "$FINAL_BAM" || die "[${SAMPLE}] Step 13E: could not put back ${PRE_BAM}"
+        rm -f "$FINAL_BAI" "${FINAL_BAM}.bai"
+        if [[ -f "$PRE_BAI" ]]; then mv -f "$PRE_BAI" "$FINAL_BAI" || die "[${SAMPLE}] Step 13E: could not put back ${PRE_BAI}"; fi
+        _ensure_index "$SAMPLE" "$FINAL_BAM" "$FINAL_BAI" "$THREADS"
+        invalidate_post_sweep_checkpoints "$SAMPLE"
+    fi
+
+    # (2) what did an earlier run record?
+    if ckpt_done "$SAMPLE" "13E_end_sweep"; then
+        marker="$(ckpt_value "$SAMPLE" "13E_end_sweep")"
+        have="${marker%%|*}"
+        if [[ "$marker" == *"|removed="* ]]; then have_removed="${marker##*|removed=}"; fi
+    fi
+    if [[ -n "$have" && "$have" == "$want" ]]; then
+        log "Step 13E already done with the same settings, skipping  (${want#endsweep-v1 }; ${have_removed:-?} template(s) were removed)"
+        # an earlier run may have been killed between the marker and the removal of the un-swept copy
+        if [[ -e "$PRE_BAM" ]]; then do_intermediate_cleanup "step 13E (un-swept BAM)" "$PRE_BAM" "$PRE_BAI"; fi
+        return 0
+    fi
+    if [[ -n "$have" ]]; then
+        if [[ "$have" == "endsweep-v1 off" || "$have_removed" == "0" ]]; then
+            note="settings changed (earlier: ${have#endsweep-v1 }; now: ${want#endsweep-v1 }); the earlier run left the BAM as it was"
+        else
+            need_restore=true
+            note="settings changed (earlier: ${have#endsweep-v1 }; now: ${want#endsweep-v1 }) and the earlier run removed templates from the BAM"
+        fi
+        why="$note"
+    else
+        why="no finished sweep yet"
+    fi
+
+    # (3) the BAM an earlier sweep changed has to come back before anything else is done with it
+    if [[ "$need_restore" == true ]]; then
+        if [[ -s "$PRE_BAM" ]]; then
+            warn "[${SAMPLE}] Step 13E: ${note}; the un-swept BAM ${PRE_BAM##*/} is put back first"
+            mv -f "$PRE_BAM" "$FINAL_BAM" || die "[${SAMPLE}] Step 13E: could not put back ${PRE_BAM}"
+            rm -f "$FINAL_BAI" "${FINAL_BAM}.bai"
+            if [[ -f "$PRE_BAI" ]]; then mv -f "$PRE_BAI" "$FINAL_BAI" || die "[${SAMPLE}] Step 13E: could not put back ${PRE_BAI}"; fi
+            _ensure_index "$SAMPLE" "$FINAL_BAM" "$FINAL_BAI" "$THREADS"
+            ckpt_clear "$SAMPLE" "13E_end_sweep"
+            invalidate_post_sweep_checkpoints "$SAMPLE"
+        else
+            error "[${SAMPLE}] Step 13E has to be redone (${why}), but the un-swept BAM no longer exists: ${PRE_BAM}"
+            error "[${SAMPLE}]   (--cleanup-intermediate or --cleanup removed it after the earlier sweep; a sweep is never run twice on the same BAM.)"
+            local _hT="${have#*T=}"; _hT="${_hT%% *}"; local _hS="${have##*strands=}"
+            error "[${SAMPLE}]   Option 1: keep the earlier result: re-run with the settings it was built with: --end-tolerance ${_hT} --dedup-strands ${_hS}"
+            error "[${SAMPLE}]   Option 2: recompute the sample from the FASTQs with the new settings: re-run with --force"
+            die   "[${SAMPLE}] Step 13E: cannot be redone without the un-swept BAM"
+        fi
+    fi
+
+    # (4) sweep off: nothing to compute
+    if ! _endsweep_on; then
+        ckpt_clear "$SAMPLE" "13E_end_sweep"
+        rm -f "${QC}/${SAMPLE}_endsweep_mqc.tsv" "${QC}/${SAMPLE}_endsweep_merged_molecules.tsv.gz"
+        log "[${SAMPLE}] Step 13E is off ($(_endsweep_off_reason)): the BAM keeps the records step 13D wrote"
+        ckpt_mark "$SAMPLE" "13E_end_sweep" "${want}|removed=0"
+        return 0
+    fi
+
+    # (5) the sweep needs the full BAM
+    if [[ ! -s "$FINAL_BAM" ]]; then
+        error "[${SAMPLE}] Step 13E has to run (${why}), but the full BAM no longer exists: ${FINAL_BAM}"
+        error "[${SAMPLE}]   (--vcr-only or an earlier cleanup removed it.)"
+        error "[${SAMPLE}]   Option 1: keep the existing results as they are: re-run with --no-end-sweep"
+        error "[${SAMPLE}]   Option 2: recompute the sample from the FASTQs with the sweep: re-run with --force"
+        die   "[${SAMPLE}] Step 13E: cannot run without the full BAM"
+    fi
+    if [[ -n "$have" ]]; then warn "[${SAMPLE}] Step 13E is redone: ${why}"; fi
+
+    # (6) stage 1: which templates are copies of one molecule?
+    ckpt_clear "$SAMPLE" "13E_end_sweep"
+    rm -f "$scan_stats" "$cl_stats" "$ap_stats" "$drop" "$audit" "$partial" "$partial_bai" \
+          "${QC}/${SAMPLE}_endsweep_mqc.tsv" "${QC}/${SAMPLE}_endsweep_merged_molecules.tsv.gz"
+    log "  -> read-1 scan | sort by UMI pair and ends | single-linkage clustering (T = ${END_TOLERANCE} bp, strands = ${DEDUP_STRANDS})"
+    if samtools view -@ "${vthreads}" -f 65 -F 3340 "${FINAL_BAM}" 2>> "${LOGFILE}" \
+       | awk -v mode=emit -v strands="${DEDUP_STRANDS}" -v stats="${scan_stats}" -f "${END_SWEEP_SCAN_AWK}" 2>> "${LOGFILE}" \
+       | _sweep_sort "${TMP}" 2>> "${LOGFILE}" \
+       | LC_ALL=C awk -v T="${END_TOLERANCE}" -v drop="${drop}" -v audit="${audit}" -v stats="${cl_stats}" \
+             -f "${END_SWEEP_CLUSTER_AWK}" 2>> "${LOGFILE}"
+    then
+        ps=(0 0 0 0)
+    else
+        ps=("${PIPESTATUS[@]}")
+    fi
+    local codes="" c bad=false
+    for c in "${ps[@]}"; do codes+="${c} "; [[ "$c" != "0" ]] && bad=true; done
+    if [[ "$bad" == true || ! -s "$scan_stats" || ! -s "$cl_stats" || ! -f "$drop" ]]; then
+        rm -f "$drop" "$audit" "$scan_stats" "$cl_stats"
+        die "[${SAMPLE}] Step 13E: the sweep pipeline failed (exit codes view/scan/sort/cluster: ${codes}) -- see ${LOGFILE}. The BAM was not changed. Use --no-end-sweep to skip this step."
+    fi
+    local n_removed
+    n_removed="$(_kvn "$cl_stats" removed)"
+    if [[ "$(wc -l < "$drop" | tr -d ' ')" != "$n_removed" ]]; then
+        die "[${SAMPLE}] Step 13E: the removal list (${drop}) does not match the statistics (${n_removed} templates): not applied. The BAM was not changed."
+    fi
+
+    # (7) stage 2: write the BAM again without them, verify, replace
+    if (( n_removed == 0 )); then
+        log "  -> no template is a copy of another one at T = ${END_TOLERANCE}: the BAM is left as it is"
+    else
+        log "  -> removing ${n_removed} template(s) (both mates) from the BAM"
+        if samtools view -h -@ "${vthreads}" "${FINAL_BAM}" 2>> "${LOGFILE}" \
+           | awk -v drop="${drop}" -v stats="${ap_stats}" -f "${END_SWEEP_APPLY_AWK}" 2>> "${LOGFILE}" \
+           | samtools view -b -@ "${THREADS}" -o "${partial}" - 2>> "${LOGFILE}"
+        then
+            ps=(0 0 0)
+        else
+            ps=("${PIPESTATUS[@]}")
+        fi
+        codes=""; bad=false
+        for c in "${ps[@]}"; do codes+="${c} "; [[ "$c" != "0" ]] && bad=true; done
+        if [[ "$bad" == true || ! -s "$partial" || ! -s "$ap_stats" ]]; then
+            rm -f "$partial" "$partial_bai"
+            die "[${SAMPLE}] Step 13E: writing the swept BAM failed (exit codes view/awk/view: ${codes}) -- see ${LOGFILE}. The BAM was not changed."
+        fi
+        samtools quickcheck -v "${partial}" >> "${LOGFILE}" 2>&1 \
+            || { rm -f "$partial" "$partial_bai"; die "[${SAMPLE}] Step 13E: the swept BAM failed samtools quickcheck (truncated?). The BAM was not changed."; }
+        samtools index -@ "${THREADS}" "${partial}" "${partial_bai}" >> "${LOGFILE}" 2>&1 \
+            || { rm -f "$partial" "$partial_bai"; die "[${SAMPLE}] Step 13E: samtools index of the swept BAM failed. The BAM was not changed."; }
+        # the records add up: before = kept + removed, after = kept, and every removed template took at least one record
+        local n_old n_new n_kept n_rec_rm
+        n_old="$(_bam_total_records "$FINAL_BAM")"; n_new="$(_bam_total_records "$partial")"
+        n_kept="$(_kvn "$ap_stats" records_kept)";  n_rec_rm="$(_kvn "$ap_stats" records_removed)"
+        if [[ ! "$n_old" =~ ^[0-9]+$ || ! "$n_new" =~ ^[0-9]+$ ]] \
+           || (( n_old != n_kept + n_rec_rm || n_new != n_kept || n_rec_rm < n_removed )); then
+            rm -f "$partial" "$partial_bai"
+            die "[${SAMPLE}] Step 13E: the record counts do not add up (BAM before ${n_old:-?}, kept ${n_kept}, removed ${n_rec_rm}, BAM after ${n_new:-?}, templates to remove ${n_removed}). The BAM was not changed."
+        fi
+        if (( n_rec_rm != 2 * n_removed )); then
+            warn "[${SAMPLE}] step 13E: ${n_rec_rm} records were removed for ${n_removed} templates (2 per template expected): some templates had no mate record in the BAM"
+        fi
+        # replace: the un-swept BAM moves aside (kept until --cleanup-intermediate), the swept one takes its place
+        rm -f "$PRE_BAM" "$PRE_BAI"
+        mv "$FINAL_BAM" "$PRE_BAM" || { rm -f "$partial" "$partial_bai"; die "[${SAMPLE}] Step 13E: could not move ${FINAL_BAM} aside"; }
+        if [[ -f "$FINAL_BAI" ]]; then mv "$FINAL_BAI" "$PRE_BAI" || true; fi
+        rm -f "${FINAL_BAM}.bai"
+        if ! mv "$partial" "$FINAL_BAM" || ! mv "$partial_bai" "$FINAL_BAI"; then
+            rm -f "$FINAL_BAM" "$FINAL_BAI"
+            mv -f "$PRE_BAM" "$FINAL_BAM" || true
+            if [[ -f "$PRE_BAI" ]]; then mv -f "$PRE_BAI" "$FINAL_BAI" || true; fi
+            die "[${SAMPLE}] Step 13E: could not move the swept BAM into place; the un-swept BAM was put back"
+        fi
+        check_output "$FINAL_BAM" "swept final BAM"
+        invalidate_post_sweep_checkpoints "$SAMPLE"
+        if [[ -s "$audit" ]]; then
+            gzip -c "$audit" > "${QC}/${SAMPLE}_endsweep_merged_molecules.tsv.gz" \
+                || warn "[${SAMPLE}] could not write ${QC}/${SAMPLE}_endsweep_merged_molecules.tsv.gz (non-fatal)"
+        fi
+    fi
+
+    end_sweep_report "$SAMPLE" "$QC" "$TMP" || true
+    ckpt_mark "$SAMPLE" "13E_end_sweep" "${want}|removed=${n_removed}"
+    rm -f "$drop" "$audit"
+    # The un-swept copy goes only NOW, after the marker: a run that is killed before this point finds the copy but no marker
+    # and repairs the BAM from it (see (1)); the other order could leave a swept BAM that no marker vouches for.
+    if (( n_removed > 0 )); then do_intermediate_cleanup "step 13E (un-swept BAM)" "$PRE_BAM" "$PRE_BAI"; fi
+    return 0
+}
+
+# ==============================================================================
+# STEP 24 -- FINAL-BAM DIAGNOSTICS   [both modes, v2.0.16; QC only, never fatal]
+#   bam_diag_step SAMPLE FINAL_BAM QC_DIR TMP_DIR THREADS
+#   One read-only pass over the final BAM: MAPQ classes of all primary mapped reads, and the share of templates that
+#   have a soft/hard clip of >= 3 bases at the 5' end of at least one read (those clips shift the unclipped 5'
+#   position that picard and fgbio use as duplicate key: class C2). Checkpoint 24_bam_diag.
+#   QC files: {SAMPLE}_bam_diag_mqc.tsv (table), {SAMPLE}_bam_mapq_mqc.tsv (bar graph); sample name {SAMPLE}_final.
+# ==============================================================================
+bam_diag_step() {
+    local SAMPLE="$1" FINAL_BAM="$2" QC="$3" TMP="$4" THREADS="$5"
+    local tsv="${QC}/${SAMPLE}_bam_diag_mqc.tsv" tsv2="${QC}/${SAMPLE}_bam_mapq_mqc.tsv" stats="${TMP}/${SAMPLE}_bam_diag.stats"
+    local vthreads=$(( THREADS < 4 ? THREADS : 4 ))
+    local -a ps=()
+    step "[${SAMPLE}] Step 24 -- final-BAM diagnostics (MAPQ classes, 5' clips)"
+    if ckpt_done "$SAMPLE" "24_bam_diag" && [[ -s "$tsv" && -s "$tsv2" ]]; then
+        log "Step 24 already done, skipping"; return 0
+    fi
+    ckpt_clear "$SAMPLE" "24_bam_diag"
+    if [[ ! -s "$FINAL_BAM" ]]; then
+        warn "[${SAMPLE}] Step 24 skipped: the full BAM is not available (QC only, non-fatal)"; return 0
+    fi
+    activate_tools samtools
+    rm -f "$stats" "$tsv" "$tsv2"
+    if samtools view -@ "${vthreads}" -F 2308 "${FINAL_BAM}" 2>> "${LOGFILE}" \
+       | awk -v mode=diag -v clipmin=3 -v stats="${stats}" -f "${END_SWEEP_SCAN_AWK}" 2>> "${LOGFILE}"
+    then
+        ps=(0 0)
+    else
+        ps=("${PIPESTATUS[@]}")
+    fi
+    if [[ "${ps[0]}" != "0" || "${ps[1]}" != "0" || ! -s "$stats" ]]; then
+        warn "[${SAMPLE}] Step 24: the diagnostics pass failed (exit codes view/awk: ${ps[*]}); QC only, non-fatal, it is retried on the next run"
+        rm -f "$stats"; return 0
+    fi
+    local n_reads b0 b1 b2 b3 n_templ n_clip p0="NA" p1="NA" p2="NA" p3="NA" pc="NA"
+    n_reads="$(_kvn "$stats" primary_reads)"; b0="$(_kvn "$stats" mapq_0)"; b1="$(_kvn "$stats" mapq_1_19)"
+    b2="$(_kvn "$stats" mapq_20_59)"; b3="$(_kvn "$stats" mapq_60)"
+    n_templ="$(_kvn "$stats" templates)"; n_clip="$(_kvn "$stats" templates_clip5)"
+    if (( n_reads > 0 )); then
+        p0="$(awk -v a="$b0" -v t="$n_reads" 'BEGIN{printf "%.2f", 100*a/t}')"; p1="$(awk -v a="$b1" -v t="$n_reads" 'BEGIN{printf "%.2f", 100*a/t}')"
+        p2="$(awk -v a="$b2" -v t="$n_reads" 'BEGIN{printf "%.2f", 100*a/t}')"; p3="$(awk -v a="$b3" -v t="$n_reads" 'BEGIN{printf "%.2f", 100*a/t}')"
+    fi
+    if (( n_templ > 0 )); then pc="$(awk -v a="$n_clip" -v t="$n_templ" 'BEGIN{printf "%.2f", 100*a/t}')"; fi
+    log "  [${SAMPLE}] Final-BAM diagnostics"
+    log "      primary mapped reads                    : ${n_reads}"
+    log "      MAPQ 0 / 1-19 / 20-59 / 60              : ${p0} % / ${p1} % / ${p2} % / ${p3} %"
+    log "      templates with a 5' clip >= 3 bp        : ${n_clip} of ${n_templ}   (${pc} %)"
+    {
+        printf '# id: "bam_diag"\n'
+        printf '# section_name: "Final BAM diagnostics (step 24)"\n'
+        printf '# description: "Mapping quality and 5-prime ends of the final BAM. MAPQ columns = share of the primary mapped reads. Clipped_5prime_pct = templates with a soft or hard clip of at least 3 bases at the 5-prime end of at least one read: such clips shift the unclipped 5-prime position that picard and fgbio use as duplicate key (class C2). Templates_scanned = read 1 of primary mapped pairs with an MC tag. Sample name = {SAMPLE}_final."\n'
+        printf '# plot_type: "table"\n'
+        printf 'Sample\tPrimary_reads\tMAPQ_0_pct\tMAPQ_1_19_pct\tMAPQ_20_59_pct\tMAPQ_60_pct\tTemplates_scanned\tClipped_5prime_pct\n'
+        printf '%s_final\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$SAMPLE" "$n_reads" "$p0" "$p1" "$p2" "$p3" "$n_templ" "$pc"
+    } > "$tsv" || warn "[${SAMPLE}] could not write ${tsv} (non-fatal)"
+    {
+        printf '# id: "bam_mapq"\n'
+        printf '# section_name: "MAPQ of the final BAM (step 24)"\n'
+        printf '# description: "Mapping quality of all primary mapped reads in the final BAM, in four classes (MAPQ 0 = multi-mapped, ambiguous). Sample name = {SAMPLE}_final."\n'
+        printf '# plot_type: "bargraph"\n'
+        printf '# pconfig:\n'
+        printf '#     id: "bam_mapq_plot"\n'
+        printf '#     title: "MAPQ of the final BAM"\n'
+        printf '#     ylab: "Reads"\n'
+        printf '#     cpswitch_c_active: false\n'
+        printf 'Sample\tMAPQ_0\tMAPQ_1_to_19\tMAPQ_20_to_59\tMAPQ_60\n'
+        printf '%s_final\t%s\t%s\t%s\t%s\n' "$SAMPLE" "$b0" "$b1" "$b2" "$b3"
+    } > "$tsv2" || warn "[${SAMPLE}] could not write ${tsv2} (non-fatal)"
+    rm -f "$stats"
+    if [[ -s "$tsv" && -s "$tsv2" ]]; then ckpt_mark "$SAMPLE" "24_bam_diag"; fi
+    return 0
+}
+
 # ==============================================================================
 # STEP 23 -- VARIANT-CALLING-READY (VCR) BAM   [optional, v2.0.13]
 #   vcr_step SAMPLE FINAL_BAM QC_DIR TMP_DIR THREADS
@@ -2018,9 +2906,12 @@ _ckpt_exists() { [[ -f "${CHECKPOINT_BASE}/${1}/${2}.done" ]]; }
 # v2.0.15: the settings a VCR BAM depends on, stored in the 23_vcr_bam checkpoint. If you add a
 # setting that changes the VCR BAM, add it here (and bump 'vcr-sig-v1') so old BAMs are rebuilt.
 _vcr_signature() {
-    local pp="off"
+    local pp="off" es=""
     [[ "$VCR_PROPER_PAIR" == true ]] && pp="on:${MAX_INSERT}"
-    printf 'vcr-sig-v1 drop=%s minmapq=%s proper_pair=%s' "$VCR_DROP" "$VCR_MIN_MAPQ" "$pp"
+    # v2.0.16: with the end-tolerant sweep on, the VCR BAM is made from the swept BAM. Appended only then,
+    # so a VCR BAM written with the sweep off (or by v2.0.15) keeps its marker when the sweep stays off.
+    if _endsweep_on; then es=" endsweep=${END_TOLERANCE}:${DEDUP_STRANDS}"; fi
+    printf 'vcr-sig-v1 drop=%s minmapq=%s proper_pair=%s%s' "$VCR_DROP" "$VCR_MIN_MAPQ" "$pp" "$es"
 }
 
 # VCR filter summary: log + MultiQC custom-content table. Non-fatal: a problem only skips it.
@@ -2290,6 +3181,11 @@ vcr_step() {
             if [[ "$DO_ERROR_RATE" == true ]]; then
                 _ckpt_exists "$SAMPLE" "21_error_rate_post" || blockers+="21_error_rate_post not finished; "
             fi
+            # v2.0.16: the sweep (dedup mode) and the final-BAM diagnostics need the full BAM too
+            if [[ "$PIPELINE_MODE" == "dedup" ]]; then
+                _ckpt_exists "$SAMPLE" "13E_end_sweep" || blockers+="13E_end_sweep not finished; "
+            fi
+            _ckpt_exists "$SAMPLE" "24_bam_diag" || blockers+="24_bam_diag not finished; "
             if [[ -z "$blockers" ]]; then
                 local sz
                 sz="$(du -sh "$FINAL_BAM" 2>/dev/null | awk '{print $1}')" || sz="?"
@@ -2572,6 +3468,20 @@ generate_flowchart() {
         _s13d_tools_md="picard ${pic_v} (MarkDuplicates, DUPLEX_UMI=${_dup_flag})"
     fi
 
+    # v2.0.16: step 13E (dedup mode, only when the sweep is on) sits between 13D and everything that reads
+    # the final BAM; _dedup_last is the node that produces the final dedup BAM.
+    local _dedup_last="S13D" _s13e_node_txt="" _s13e_files_html="" _s13e_files_md="" _s13e_tools_md="" _s13e_mode_label="off"
+    local _e13_txt
+    if [[ "$PIPELINE_MODE" == "dedup" ]] && _endsweep_on; then
+        _dedup_last="S13E"
+        _e13_txt="same UMI pair + both unclipped 5-prime ends within ${END_TOLERANCE} bp = one molecule (strands ${DEDUP_STRANDS})"
+        _s13e_mode_label="ON, T = ${END_TOLERANCE} bp"
+        _s13e_node_txt="awk scan of read 1 + sort + single-linkage clustering<br/>${_e13_txt}<br/>best template kept, copies removed with both mates<br/>un-swept BAM kept in tmp until --cleanup-intermediate"
+        _s13e_files_html="<code>{SAMPLE}.dedup.bam</code> FINAL (swept)<br/><code>*_endsweep_mqc.tsv</code>, <code>*_endsweep_merged_molecules.tsv.gz</code>"
+        _s13e_files_md='`{SAMPLE}.dedup.bam` FINAL (swept), `*_endsweep_mqc.tsv`, `*_endsweep_merged_molecules.tsv.gz`'
+        _s13e_tools_md="samtools ${sam_v} view + awk + sort: ${_e13_txt}"
+    fi
+
     # Build Mermaid source into $mmd. <br/> = multi-line label separator.
     local mmd
     mmd='flowchart TD
@@ -2614,12 +3524,15 @@ generate_flowchart() {
     else
         mmd+="
     S13D[\"${_s13d_title} [FG]<br/>${_s13d_txt}<br/>{SAMPLE}.dedup.bam FINAL\"]:::fg"
+        [[ "$_dedup_last" == "S13E" ]] && mmd+="
+    S13E[\"13E End-tolerant duplicate sweep [FG]<br/>${_s13e_node_txt}<br/>{SAMPLE}.dedup.bam FINAL\"]:::fg"
     fi
 
     mmd+="
     S19[\"19 CollectHsMetrics post [BG]<br/>picard ${pic_v}<br/>{S}_post.hs_metrics.txt\"]:::bg
     S20[\"20 flagstat + idxstats [BG]<br/>samtools ${sam_v}<br/>{S}_final.flagstat.txt / idxstats.txt\"]:::bg
-    S22[\"22a/b/c metrics on FINAL BAM [BG]<br/>picard ${pic_v} AlignmentSummary + InsertSize<br/>samtools ${sam_v} stats<br/>{S}_final.*\"]:::bg"
+    S22[\"22a/b/c metrics on FINAL BAM [BG]<br/>picard ${pic_v} AlignmentSummary + InsertSize<br/>samtools ${sam_v} stats<br/>{S}_final.*\"]:::bg
+    S24[\"24 Final-BAM diagnostics [FG]<br/>samtools ${sam_v} view + awk, read only<br/>MAPQ classes, share of templates with a 5-prime clip<br/>{S}_bam_diag_mqc.tsv, {S}_bam_mapq_mqc.tsv\"]:::fg"
 
     [[ "$DO_ERROR_RATE" == true ]] && mmd+="
     S21[\"21 ErrorRateByReadPosition post [BG]<br/>fgbio ${fgb_v}<br/>{S}_post.error_rate_by_read_position.txt\"]:::bg"
@@ -2674,14 +3587,16 @@ generate_flowchart() {
     S18 --> S19 & S20"
         fi
     else
+        [[ "$_dedup_last" == "S13E" ]] && mmd+="
+    S13D --> S13E"
         if [[ "$DO_ERROR_RATE" == true ]]; then
             mmd+="
     S11 & S12 & S12b -.-> S13D
-    S13D --> S19 & S20 & S21"
+    ${_dedup_last} --> S19 & S20 & S21"
         else
             mmd+="
     S11 & S12 -.-> S13D
-    S13D --> S19 & S20"
+    ${_dedup_last} --> S19 & S20"
         fi
     fi
 
@@ -2690,14 +3605,15 @@ generate_flowchart() {
     [[ "$DO_ERROR_RATE" == true ]] && mmd+="
     S21 -.-> OUT"
     local _final_node="S18"
-    [[ "$PIPELINE_MODE" == "dedup" ]] && _final_node="S13D"
+    [[ "$PIPELINE_MODE" == "dedup" ]] && _final_node="${_dedup_last}"
     mmd+="
-    ${_final_node} --> S22
-    S22 -.-> OUT"
+    ${_final_node} --> S22 & S24
+    S22 -.-> OUT
+    S24 -.-> OUT"
     if [[ "$DO_VCR" == true ]]; then
         mmd+="
     S23[\"23 VCR BAM [OPT]<br/>samtools ${sam_v} view -F ${vcr_mask}${vcr_q}<br/>{SAMPLE}.${PIPELINE_MODE}.vcr.bam<br/>+ {S}_vcr flagstat / stats / HsMetrics<br/>keep full BAM: $( [[ "$VCR_ONLY" == true ]] && echo no || echo yes )\"]:::opt
-    S19 & S20 & S22 -.-> S23
+    S19 & S20 & S22 & S24 -.-> S23
     S23 -.-> OUT"
     fi
 
@@ -2728,6 +3644,8 @@ generate_flowchart() {
         step_rows+="<tr><td>18</td><td>picard ${pic_v} AddOrReplaceReadGroups</td><td>consensus</td><td><code>{SAMPLE}.consensus.bam</code> FINAL</td><td class='fg-cell'>fg</td></tr>"
     else
         step_rows+="<tr><td>13D</td><td>${_s13d_txt}</td><td>dedup</td><td>${_s13d_files_html}</td><td class='fg-cell'>fg</td></tr>"
+        [[ "$_dedup_last" == "S13E" ]] && \
+            step_rows+="<tr><td>13E</td><td>${_s13e_node_txt}</td><td>dedup</td><td>${_s13e_files_html}</td><td class='fg-cell'>fg</td></tr>"
     fi
     step_rows+="<tr><td>19</td><td>picard ${pic_v} CollectHsMetrics</td><td>shared</td><td><code>*_post.hs_metrics.txt</code></td><td class='bg-cell'>bg</td></tr>"
     step_rows+="<tr><td>20</td><td>samtools ${sam_v} flagstat/idxstats</td><td>shared</td><td><code>*_final.flagstat.txt</code>, <code>*_final.idxstats.txt</code></td><td class='bg-cell'>bg</td></tr>"
@@ -2736,6 +3654,7 @@ generate_flowchart() {
     step_rows+="<tr><td>22a</td><td>picard ${pic_v} CollectAlignmentSummaryMetrics</td><td>shared</td><td><code>*_final.alignment_summary_metrics.txt</code></td><td class='bg-cell'>bg</td></tr>"
     step_rows+="<tr><td>22b</td><td>picard ${pic_v} CollectInsertSizeMetrics</td><td>shared</td><td><code>*_final.insert_size_metrics.txt</code>, <code>*_final.insert_size_histogram.pdf</code></td><td class='bg-cell'>bg</td></tr>"
     step_rows+="<tr><td>22c</td><td>samtools ${sam_v} stats</td><td>shared</td><td><code>*_final.samtools_stats.txt</code></td><td class='bg-cell'>bg</td></tr>"
+    step_rows+="<tr><td>24</td><td>samtools ${sam_v} view + awk (read only): MAPQ classes, share of templates with a 5-prime clip</td><td>shared</td><td><code>*_bam_diag_mqc.tsv</code>, <code>*_bam_mapq_mqc.tsv</code></td><td class='fg-cell'>fg</td></tr>"
     [[ "$DO_VCR" == true ]] && \
         step_rows+="<tr><td>23</td><td>samtools ${sam_v} view -F ${vcr_mask}${vcr_q}<br/>(drop=${VCR_DROP}, min MAPQ=${VCR_MIN_MAPQ})<br/>+ flagstat, stats, picard ${pic_v} HsMetrics</td><td>shared (opt)</td><td><code>{SAMPLE}.${PIPELINE_MODE}.vcr.bam</code><br/><code>*_vcr.flagstat.txt</code>, <code>*_vcr.samtools_stats.txt</code>, <code>*_vcr.hs_metrics.txt</code>, <code>*_vcr_filter_mqc.tsv</code></td><td class='opt-cell'>opt fg + bg</td></tr>"
 
@@ -2753,6 +3672,7 @@ generate_flowchart() {
 | Mode | ${mode_label} |
 | Aligner | ${ALIGNER} ${ALIGNER_VERSION} (${ALIGNER_REASON}) |
 | VCR BAM (step 23) | ${DO_VCR} (drop=${VCR_DROP}, min MAPQ=${VCR_MIN_MAPQ}, keep full BAM: $( [[ "$VCR_ONLY" == true ]] && echo no || echo yes )) |
+| End-tolerant sweep (step 13E) | ${_s13e_mode_label} |
 | BQSR | ${DO_BQSR} |
 | ErrorRateByReadPosition | ${DO_ERROR_RATE} |
 | Background QC | ${DO_BG_QC} |
@@ -2800,12 +3720,15 @@ MDHEADER
             echo "| 18 AddOrReplaceReadGroups | picard ${pic_v} | consensus | \`{SAMPLE}.consensus.bam\` FINAL | fg |"
         else
             echo "| **${_s13d_title}** | ${_s13d_tools_md} | dedup | ${_s13d_files_md} | fg |"
+            [[ "$_dedup_last" == "S13E" ]] && \
+                echo "| **13E End-tolerant duplicate sweep** | ${_s13e_tools_md} | dedup | ${_s13e_files_md} | fg |"
         fi
         echo "| 19 CollectHsMetrics post | picard ${pic_v} | shared | \`*_post.hs_metrics.txt\` | bg |"
         echo "| 20 flagstat + idxstats | samtools ${sam_v} | shared | \`*_final.flagstat.txt\`, \`*_final.idxstats.txt\` | bg |"
         [[ "$DO_ERROR_RATE" == true ]] && \
             echo "| **21 ErrorRateByReadPosition post** | fgbio ${fgb_v} | shared (opt) | \`*_post.error_rate_by_read_position.txt\` | bg |"
         echo "| 22a-c AlignmentSummary / InsertSize / stats (final) | picard ${pic_v}, samtools ${sam_v} | shared | \`*_final.alignment_summary_metrics.txt\`, \`*_final.insert_size_metrics.txt\`, \`*_final.samtools_stats.txt\` | bg |"
+        echo "| 24 Final-BAM diagnostics | samtools ${sam_v} view + awk (read only) | shared | \`*_bam_diag_mqc.tsv\`, \`*_bam_mapq_mqc.tsv\` | fg |"
         [[ "$DO_VCR" == true ]] && \
             echo "| **23 VCR BAM** | samtools ${sam_v} view -F ${vcr_mask}${vcr_q} (drop=${VCR_DROP}, min MAPQ=${VCR_MIN_MAPQ}) | shared (opt) | \`{SAMPLE}.${PIPELINE_MODE}.vcr.bam\`, \`*_vcr.flagstat.txt\`, \`*_vcr.samtools_stats.txt\`, \`*_vcr.hs_metrics.txt\`, \`*_vcr_filter_mqc.tsv\` | opt fg+bg |"
 
@@ -2828,8 +3751,11 @@ MDHEADER
             echo "| fgbio GroupByUmi family size (dedup) | \`*_grouped.family_size_histogram.txt\` |"
             echo "| UMI-tolerant dedup table (custom content) | \`*_dedup_umi_mqc.tsv\` |"
         }
+        [[ "$_dedup_last" == "S13E" ]] && \
+            echo "| End-tolerant duplicate sweep table (custom content) | \`*_endsweep_mqc.tsv\` |"
         echo "| samtools flagstat | \`*_final.flagstat.txt\` |"
         echo "| samtools idxstats | \`*_final.idxstats.txt\` |"
+        echo "| Final BAM diagnostics: table and MAPQ bar graph (custom content) | \`*_bam_diag_mqc.tsv\`, \`*_bam_mapq_mqc.tsv\` |"
         [[ "$DO_VCR" == true ]] && \
             echo "| VCR BAM QC (samtools flagstat / stats, Picard HsMetrics, VCR filter table) | \`*_vcr.flagstat.txt\`, \`*_vcr.samtools_stats.txt\`, \`*_vcr.hs_metrics.txt\`, \`*_vcr_filter_mqc.tsv\` |"
         [[ "$DO_BQSR" == true ]] && \
@@ -2925,6 +3851,7 @@ MDHEADER
     <tr><td>GROUP_MIN_MAPQ</td><td>${GROUP_MIN_MAPQ}</td></tr>
     <tr><td>GROUP_EDITS (--umi-edits)</td><td>${GROUP_EDITS}</td></tr>
     <tr><td>DEDUP_STRANDS (--dedup-strands)</td><td>${DEDUP_STRANDS}</td></tr>
+    <tr><td>END_TOLERANCE (--end-tolerance, step 13E)</td><td>${END_TOLERANCE} (${_s13e_mode_label})</td></tr>
     <tr><td>CUTADAPT_QUALITY</td><td>${CUTADAPT_QUALITY}</td></tr>
     <tr><td>CUTADAPT_MIN_LENGTH</td><td>${CUTADAPT_MIN_LENGTH}</td></tr>
     <tr><td colspan="2" style="background:#f0f0f0;font-weight:bold;padding:4px 10px">Flags</td></tr>
@@ -3745,6 +4672,16 @@ process_sample() {
     fi  # end sequential/bg metrics
 
     # ==========================================================================
+    # DEDUP MODE ONLY: step 13E -- end-tolerant duplicate sweep (v2.0.16)
+    # Runs on the finished 13D BAM, before everything that reads FINAL_BAM (steps 19-24).
+    # See end_sweep_step() for what it does, its checkpoint and its resume rules. It is a
+    # no-op ("off" marker) with --no-end-sweep / --end-tolerance 0 / --umi-edits 0.
+    # ==========================================================================
+    if [[ "$PIPELINE_MODE" == "dedup" ]]; then
+        end_sweep_step "$SAMPLE" "$FINAL_BAM" "$QC" "$TMP" "$EFF_THREADS"
+    fi
+
+    # ==========================================================================
     # CONSENSUS MODE ONLY: steps 14-18
     # ==========================================================================
     if [[ "$PIPELINE_MODE" == "consensus" ]]; then
@@ -4110,6 +5047,12 @@ process_sample() {
     fi
 
     # ==========================================================================
+    # STEP 24 -- final-BAM diagnostics (v2.0.16, both modes, QC only, never fatal)
+    # Read-only pass over FINAL_BAM, so it sits before step 23 (--vcr-only removes the full BAM there).
+    # ==========================================================================
+    bam_diag_step "$SAMPLE" "$FINAL_BAM" "$QC" "$TMP" "$EFF_THREADS" || true
+
+    # ==========================================================================
     # STEP 23 -- optional variant-calling-ready BAM (v2.0.13)
     # After all QC on the full BAM, so --vcr-only can safely remove it.
     # ==========================================================================
@@ -4142,7 +5085,10 @@ generate_multiqc_config() {
 
     # Build a safe single-line run-info string (no newlines, no special YAML chars)
     local _run_info
-    _run_info="mode=${PIPELINE_MODE} aligner=${ALIGNER}-${ALIGNER_VERSION} bqsr=${DO_BQSR} error_rate=${DO_ERROR_RATE} vcr=${DO_VCR} started=${SCRIPT_START} out=${OUTPUT_DIR}"
+    # v2.0.16: endsweep = the tolerance of step 13E in bp, or off (consensus mode, --umi-edits 0, --no-end-sweep)
+    local _sweep_info="off"
+    if _endsweep_on; then _sweep_info="${END_TOLERANCE}bp-${DEDUP_STRANDS}"; fi
+    _run_info="mode=${PIPELINE_MODE} aligner=${ALIGNER}-${ALIGNER_VERSION} bqsr=${DO_BQSR} error_rate=${DO_ERROR_RATE} vcr=${DO_VCR} endsweep=${_sweep_info} started=${SCRIPT_START} out=${OUTPUT_DIR}"
 
     # NOTE: stage suffixes (_pre, _aligned, _final) are intentionally NOT listed
     # in extra_fn_clean_exts. Keeping them means MultiQC shows e.g.
@@ -4288,6 +5234,12 @@ main() {
     log "  Proper-pair gate 13D   : ${_g13}   (--dedup-proper-pair / --no-dedup-proper-pair)"
     log "  Proper-pair gate VCR   : ${_gvcr}   (--vcr-proper-pair / --no-vcr-proper-pair)"
     log "  Max insert (--max-insert): ${MAX_INSERT} bp$( (( MAX_INSERT == 0 )) && printf '  (0 = flag 0x2 only)' )"
+    local _e13="off ($(_endsweep_off_reason))"
+    if   [[ "$PIPELINE_MODE" != "dedup" ]]; then _e13="n/a (consensus mode)"
+    elif (( GROUP_EDITS == 0 ));            then _e13="n/a (--umi-edits 0: exact UMI, as v2.0.13)"
+    elif _endsweep_on;                      then _e13="ON: same UMI pair + both unclipped 5' ends within ${END_TOLERANCE} bp = one molecule (strands: ${DEDUP_STRANDS})"
+    fi
+    log "  End-tolerant sweep 13E : ${_e13}   (--end-tolerance / --no-end-sweep)"
     log "  Cleanup tmp (end)      : ${DO_CLEANUP}"
     log "  Cleanup intermediate   : ${DO_INTERMEDIATE_CLEANUP}"
     log "  Force re-run           : ${FORCE}"
@@ -4325,6 +5277,11 @@ main() {
         umi_canon_selftest
         probe_fgbio_features
     fi
+
+    # v2.0.16: the awk programs of step 13E are written once here (the step-24 diagnostics of BOTH modes use the
+    # scan program too); the self-test with this node's awk and sort runs only when the sweep is on.
+    write_end_sweep_awk
+    if _endsweep_on; then end_sweep_selftest; fi
 
     check_disk_space "$OUTPUT_DIR" 150
     prepare_interval_lists
