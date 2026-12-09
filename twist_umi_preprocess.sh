@@ -1,10 +1,86 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_preprocess.sh                                              v2.0.16
+# twist_umi_preprocess.sh                                              v2.0.17
 #
 # FASTQ (demultiplexed, PE150) -> consensus OR UMI-aware-deduplicated BAM
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
 # AUTHOR:   Nick Veltmaat
+#
+# CHANGES IN v2.0.17:
+#
+#   WHY  (logs of the Nibbler runs of 4-6 December 2026)
+#     1. run_tool() lost the exit status of the tool. Inside 'if ! cmd; then' the value of '$?' is the status of the
+#        negation, which is 0, so every failure was logged as "(exit 0)" and run_tool returned 0: under set -e the
+#        sample went on to the next line, and whether it stopped depended on a later check_output that happened to
+#        look for the missing file. Seen: BaseRecalibrator failed (GATK could not start java) and ApplyBQSR still ran;
+#        in a batch that shared its output directory with a second run (see 2), a failed BQSR step or samtools index
+#        was followed by more steps because a file with the expected name existed, and two samples ended with an empty
+#        VCR BAM without being listed as failed.
+#        Of the 25 run_tool calls, 19 are followed by check_output. BaseRecalibrator (its table), three samtools index
+#        calls (recal, dedup final, consensus dedup) and the two FastQC calls without --bg-qc were not checked at all.
+#     2. Nothing stopped a second run in the same --output-dir. Every start rewrites the shared files in tmp/ (the awk
+#        programs, the self-tests), the per-sample temporary names are fixed, and a sample that finishes removes
+#        tmp/{SAMPLE}. One batch was started twice on the same directory by accident: MarkDuplicates lost its temporary
+#        files, FastqToSam rewrote an unaligned BAM while the other run read it, samtools sort temporary files collided;
+#        14 samples failed, at least 5 more finished with signs of mixed data, and the whole batch had to be redone.
+#
+#   FIX 1: run_tool() KEEPS THE TOOL'S EXIT STATUS
+#     A failing tool now ends the sample with the tool's own exit status and "FAILED: <tool> (exit N)" in the sample
+#     log. No checkpoint is written for that step, the sample is listed as FAILED at the end of the run, and re-running
+#     the same command with the same --output-dir restarts at that step. At start-up (BedToIntervalList) a failure stops
+#     the run, as check_output already did.
+#     FastQC raw / trimmed without --bg-qc are non-fatal, as they already were with --bg-qc: a warning, no checkpoint,
+#     retried on the next run. (Before, their checkpoint was set even when FastQC failed, so it was never retried.)
+#
+#   FIX 2: ONE RUN PER OUTPUT DIRECTORY                --break-lock   (new)
+#     At start-up, before anything is written to tmp/, qc/ or .checkpoints/, the run takes the lock
+#     {output-dir}/.pipeline.lock (mkdir is atomic, also on a shared file system) and writes host, PID, SLURM job id and
+#     start time into .pipeline.lock/owner. The lock is removed when the run ends: normally, by an error (die), on
+#     scancel or the time limit (SIGTERM; the exit status stays 143), on SIGINT and SIGHUP. Only the main shell removes
+#     it; the sample subshells do not. The traps are set before mkdir, so a signal between mkdir and writing the owner
+#     file also removes the lock (found while testing: without that, such a lock had no owner and needed --break-lock).
+#     If the lock is already there:
+#       the other run is alive (sacct says its job is PENDING/RUNNING/..., or its PID runs on this host)
+#         -> the run stops: "Another pipeline run is using <dir> (...)", with the ways out. Nothing is written.
+#       the other run is gone (sacct says COMPLETED/FAILED/CANCELLED/TIMEOUT/OUT_OF_MEMORY/NODE_FAIL/..., its PID no
+#       longer exists on this host, or it is this same SLURM job after a requeue)
+#         -> a warning, the old lock is removed and the run continues.
+#       cannot tell (owner on another node and sacct gives nothing; no owner file yet) -> the run stops.
+#     --break-lock removes an existing lock without checking. Only for a lock left by a run that is known to be gone.
+#
+#   UNCHANGED ON PURPOSE
+#     Records, tools, tool options and step order: a run that succeeds in v2.0.16 gives the same output in v2.0.17.
+#     Checkpoint names, resume behaviour, --force, and the failure handling of the --bg-qc groups.
+#     No switch back: FIX 1 only changes what happens after a tool has already failed, and for FIX 2 there is no working
+#     behaviour to return to (two runs in one output directory were never safe). Runs in different output directories,
+#     and the SLURM array wrapper (one output directory per sample), are not affected.
+#
+#   KNOWN LIMITS
+#     - SIGKILL (node failure, the kill after the grace period) leaves the lock behind. The next run removes it when
+#       sacct or the PID shows the owner is gone; otherwise it stops and names --break-lock.
+#     - Without sacct, a lock of a run on another node can only be removed with --break-lock.
+#     - Two new runs that find the same stale lock in the same moment could both remove it and both continue (needs a
+#       crashed run plus two starts within about a second).
+#     - A recycled PID on the same host counts as alive (the run stops): the safe side.
+#     - The lock guards against other runs of this script only, not against files changed or removed by hand.
+#     - logs/pipeline_<timestamp>.log has one-second resolution: a run refused in the same second as the running one
+#       started writes its refusal into that run's log file.
+#
+#   TESTS  (Windows 11, Git Bash, bash 5.3, NTFS; shellcheck not available; NOT run on Nibbler)
+#     bash -n. The run_tool and lock functions copied out of this script (identical to the prototype apart from one
+#     comment) pass the 40 checks of docs/proposals/v2.0.17/prototype/test_proto.sh: the v2.0.16 run_tool continues
+#     after a failure and reports "exit 0"; the new one stops with the tool's status (1 and 3), leaves success unchanged,
+#     and the non-fatal FastQC pattern continues without a checkpoint. Lock: refused while the first run runs; removed at
+#     a normal exit, at die, at SIGTERM (exit 143) and at a SIGTERM between mkdir and the owner file; kept when sample
+#     subshells exit; left by SIGKILL and removed by the next run; stub sacct RUNNING -> refused, CANCELLED -> removed,
+#     nothing for a run on another node -> refused; --break-lock; the same SLURM job id; no owner file -> refused;
+#     8 runs started at the same moment -> exactly one runs.
+#     The whole script with inputs that do not exist (it stops at input validation): no lock -> locked, stopped, lock
+#     removed; a lock of a live process -> refused, nothing written in tmp/, qc/ or .checkpoints/, that lock untouched;
+#     the same with --break-lock -> removed with a warning, locked, removed at the exit; a lock of a PID that is gone ->
+#     removed with a warning.
+#     Not tested: a run with stub tools (a failing GATK stopping the sample at step 10, a failing FastQC that does not),
+#     Nibbler's shared file system across nodes, the real sacct.
 #
 # CHANGES IN v2.0.16:
 #
@@ -712,6 +788,12 @@
 #   sbatch ... --mode dedup --error-rate \
 #     --known-sites /path/to/Homo_sapiens_assembly38.dbsnp138.vcf.gz
 #
+# QUICK START (v2.0.17: one run per --output-dir; a failing tool stops its sample with the tool's exit status):
+#   A second run on the same --output-dir stops at start-up ("Another pipeline run is using ..."): wait for the first
+#   one, or use another --output-dir. A lock left by a killed run is removed automatically when sacct or the PID shows
+#   that run is gone; otherwise, and only if you are sure nothing is using the directory, add --break-lock.
+#   After "FAILED: <tool> (exit N)": fix the cause and re-run the SAME command with the SAME --output-dir (no --force).
+#
 # QUICK START (v2.0.16: end-tolerant duplicate sweep, step 13E; on by default in dedup mode with --umi-edits > 0):
 #   sbatch ... --mode dedup --vcr                 (= --end-tolerance 5; the VCR BAM is made from the swept BAM)
 #   the v2.0.15 records again: --no-end-sweep     another tolerance: --end-tolerance 3   (0-50 bp; above 10 warns)
@@ -752,7 +834,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.16"
+readonly SCRIPT_VERSION="2.0.17"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
@@ -803,6 +885,7 @@ DO_INTERMEDIATE_CLEANUP=false
 DO_BG_QC=false
 PARALLEL_SAMPLES=1
 FORCE=false
+BREAK_LOCK=false            # v2.0.17: remove an existing output-directory lock without checking its owner
 
 # -- Aligner (v2.0.13) ---------------------------------------------------------
 ALIGNER="auto"            # auto | bwa-mem2 | bwa   (auto: bwa-mem2 if usable, else bwa)
@@ -872,13 +955,16 @@ error() { printf "[%s ERROR]  %s\n"  "$(_ts)" "$*" | tee -a "${LOGFILE:-/dev/nul
 step()  { printf "\n======  %s  ======\n" "$*"      | tee -a "${LOGFILE:-/dev/null}"; }
 die()   { error "$*"; exit 1; }
 
+# v2.0.17: the exit status is taken from the tool itself. Before, '$?' inside 'if ! cmd; then' was the status of
+# the negation (0), so a failed tool was logged as "exit 0", run_tool returned 0 and the sample went on.
 run_tool() {
     local label="$1"; shift
     log "  -> ${label}"
-    if ! "$@" >> "${LOGFILE}" 2>&1; then
-        local rc=$?
+    local rc=0
+    "$@" >> "${LOGFILE}" 2>&1 || rc=$?
+    if (( rc != 0 )); then
         error "  FAILED: ${label}  (exit ${rc}) -- see log: ${LOGFILE}"
-        return $rc
+        return "$rc"
     fi
 }
 
@@ -937,6 +1023,86 @@ bg_wait_all() {
     _BG_PIDS=(); _BG_NAMES=(); _BG_LOGS=()
     [[ "$any_failed" == true ]] && return 1
     return 0
+}
+
+# ==============================================================================
+# OUTPUT DIRECTORY LOCK (v2.0.17)
+# ==============================================================================
+# One run per --output-dir. Two runs in one directory rewrite the shared files in tmp/ at start-up, use the same
+# per-sample temporary names and remove each other's tmp/<SAMPLE> (batch 5, Dec 2026). The lock is the directory
+# {output-dir}/.pipeline.lock (mkdir is atomic, also on shared file systems) with a file 'owner': host, pid, job,
+# started (tab-separated). It is removed by the EXIT trap of the main shell only; the sample subshells do not run it.
+LOCK_DIR=""
+LOCK_PID=""
+
+# lock_field DIR KEY -> the value of KEY in DIR/owner (empty when missing)
+lock_field() { awk -F'\t' -v k="$2" '$1 == k { v = $2 } END { print v }' "$1/owner" 2>/dev/null || true; }
+
+# lock_owner_state DIR -> "alive|reason", "dead|reason" or "unknown|reason"
+lock_owner_state() {
+    local d="$1" o_host o_pid o_job st=""
+    o_host="$(lock_field "$d" host)"; o_pid="$(lock_field "$d" pid)"; o_job="$(lock_field "$d" job)"
+    if [[ -z "$o_host" || -z "$o_pid" ]]; then
+        echo "unknown|the lock has no owner information (a run may be starting right now)"; return
+    fi
+    local who="PID ${o_pid} on ${o_host}${o_job:+, SLURM job ${o_job}}"
+    if [[ -n "$o_job" && "$o_job" == "${SLURM_JOB_ID:-}" ]]; then
+        echo "dead|${who}: this is the same SLURM job, restarted"; return
+    fi
+    if [[ -n "$o_job" ]] && command -v sacct >/dev/null 2>&1; then
+        st="$(sacct -n -X -P -j "$o_job" -o State 2>/dev/null | awk 'NR == 1 { s = $1 } END { print s }')" || st=""
+        case "$st" in
+            "") ;;
+            PENDING|RUNNING|REQUEUED|RESIZING|SUSPENDED|COMPLETING|CONFIGURING|STOPPED|SIGNALING|STAGE_OUT)
+                echo "alive|${who}: sacct says ${st}"; return ;;
+            *)  echo "dead|${who}: sacct says ${st}"; return ;;
+        esac
+    fi
+    if [[ "$o_host" == "$(hostname)" ]]; then
+        if kill -0 "$o_pid" 2>/dev/null; then echo "alive|${who}: the process is running"
+        else echo "dead|${who}: the process no longer exists"; fi
+        return
+    fi
+    echo "unknown|${who}: cannot be checked from $(hostname)"
+}
+
+# EXIT trap: only the shell that took the lock removes it, and only while 'owner' names this run (or is not written
+# yet: a signal right after mkdir)
+release_output_lock() {
+    [[ -n "$LOCK_PID" && "$BASHPID" == "$LOCK_PID" ]] || return 0
+    local p; p="$(lock_field "$LOCK_DIR" pid)"
+    [[ -z "$p" || "$p" == "$$" ]] && rm -rf "$LOCK_DIR"
+    return 0
+}
+
+acquire_output_lock() {
+    LOCK_DIR="${OUTPUT_DIR}/.pipeline.lock"
+    local try state reason
+    # Set BEFORE mkdir, so that a signal between mkdir and writing 'owner' still removes the lock. Without the
+    # HUP/INT/TERM traps bash ends on scancel / the time limit without running the EXIT trap. Until LOCK_PID is set
+    # the EXIT trap does nothing (a refused run leaves the other run's lock alone).
+    trap release_output_lock EXIT
+    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+    for try in 1 2 3; do
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            LOCK_PID="$BASHPID"
+            printf 'host\t%s\npid\t%s\njob\t%s\nstarted\t%s\n' \
+                "$(hostname)" "$$" "${SLURM_JOB_ID:-}" "$(date '+%Y-%m-%dT%H:%M:%S')" > "${LOCK_DIR}/owner"
+            log "Output directory locked: ${LOCK_DIR}"
+            return 0
+        fi
+        IFS='|' read -r state reason <<< "$(lock_owner_state "$LOCK_DIR")"
+        if [[ "$state" == dead || "$BREAK_LOCK" == true ]]; then
+            local how=""
+            [[ "$state" != dead ]] && how="; removed because --break-lock was given"
+            warn "Removing the lock of an earlier run (${reason}${how})"
+            BREAK_LOCK=false
+            if mv "$LOCK_DIR" "${LOCK_DIR}.stale.$$" 2>/dev/null; then rm -rf "${LOCK_DIR}.stale.$$"; fi
+            continue
+        fi
+        die "Another pipeline run is using ${OUTPUT_DIR} (${reason}). Two runs in one output directory overwrite each other's files. Wait for it to finish, use another --output-dir, or, only if you are sure it is not running, add --break-lock."
+    done
+    die "Could not lock ${OUTPUT_DIR} after 3 attempts"
 }
 
 # ==============================================================================
@@ -1009,6 +1175,10 @@ OPTIONAL
   --cleanup           Remove per-sample tmp directory on success
   --cleanup-intermediate  Remove large intermediates as soon as safe
   --force             Ignore checkpoints; re-run all steps
+  --break-lock        (v2.0.17) Remove the lock {output-dir}/.pipeline.lock without checking
+                      whether its run is still alive. Only for a lock left by a run that is
+                      known to be gone (a lock of a finished or killed run is removed
+                      automatically when sacct or the PID shows it is gone)
   --base-modules STR  Space-separated extra modules to load first
 
 ALIGNER  (v2.0.13)
@@ -1173,6 +1343,7 @@ parse_args() {
             --cleanup)               DO_CLEANUP=true;             shift   ;;
             --cleanup-intermediate)  DO_INTERMEDIATE_CLEANUP=true; shift  ;;
             --force)                 FORCE=true;                  shift   ;;
+            --break-lock)            BREAK_LOCK=true;             shift   ;;
             --base-modules)          BASE_MODULES="$2";           shift 2 ;;
             --mod-bwa)               MOD_BWA="$2";                shift 2 ;;
             --mod-samtools)          MOD_SAMTOOLS="$2";           shift 2 ;;
@@ -4066,9 +4237,13 @@ process_sample() {
         if [[ "$need02" == true ]]; then
             step "[${SAMPLE}] Step 02 -- FastQC (raw)"
             activate_tools fastqc
-            run_tool "FastQC (raw)" \
-                fastqc --quiet --threads 2 --outdir "$QC" "$MERGED_R1" "$MERGED_R2"
-            ckpt_mark "$SAMPLE" "02_fastqc_raw"
+            # non-fatal, as with --bg-qc (v2.0.17: run_tool now returns the tool's status)
+            if run_tool "FastQC (raw)" \
+                    fastqc --quiet --threads 2 --outdir "$QC" "$MERGED_R1" "$MERGED_R2"; then
+                ckpt_mark "$SAMPLE" "02_fastqc_raw"
+            else
+                warn "[${SAMPLE}] FastQC raw failed -- will retry on re-run"
+            fi
         elif [[ "$skip02" == true ]]; then log "[${SAMPLE}] Step 02 -- skipped (see the warning above)"
         else log "[${SAMPLE}] Step 02 -- already done"; fi
 
@@ -4120,9 +4295,13 @@ process_sample() {
         if [[ "$need04" == true ]]; then
             step "[${SAMPLE}] Step 04 -- FastQC (trimmed)"
             activate_tools fastqc
-            run_tool "FastQC (trimmed)" \
-                fastqc --quiet --threads 2 --outdir "$QC" "$TRIMMED_R1" "$TRIMMED_R2"
-            ckpt_mark "$SAMPLE" "04_fastqc_trimmed"
+            # non-fatal, as with --bg-qc (v2.0.17: run_tool now returns the tool's status)
+            if run_tool "FastQC (trimmed)" \
+                    fastqc --quiet --threads 2 --outdir "$QC" "$TRIMMED_R1" "$TRIMMED_R2"; then
+                ckpt_mark "$SAMPLE" "04_fastqc_trimmed"
+            else
+                warn "[${SAMPLE}] FastQC trimmed failed -- will retry on re-run"
+            fi
         else log "[${SAMPLE}] Step 04 -- already done"; fi
 
         if [[ "$need05" == true ]]; then
@@ -5155,6 +5334,8 @@ main() {
 
     mkdir -p "${OUTPUT_DIR}" "${OUTPUT_DIR}/logs" "${OUTPUT_DIR}/tmp" "${OUTPUT_DIR}/qc"
     LOGFILE="${OUTPUT_DIR}/logs/pipeline_$(date '+%Y%m%d_%H%M%S').log"
+    # v2.0.17: one run per output directory, taken before anything is written to tmp/, .checkpoints/ or qc/
+    acquire_output_lock
     CHECKPOINT_BASE="${OUTPUT_DIR}/.checkpoints"
     mkdir -p "$CHECKPOINT_BASE"
 
