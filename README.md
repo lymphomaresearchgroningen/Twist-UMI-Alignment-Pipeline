@@ -117,6 +117,7 @@ sampleC
 | `--cleanup` | Remove the per-sample temporary directory on success |
 | `--cleanup-intermediate` | Remove large intermediate files as soon as it is safe |
 | `--force` | Ignore checkpoints and rerun all steps |
+| `--break-lock` | (v2.0.17) Remove the output-directory lock `{output-dir}/.pipeline.lock` without checking whether its run is still alive; only for a lock left by a run that is known to be gone |
 | `--base-modules STR` | Space-separated extra modules to load first |
 
 ### Module overrides

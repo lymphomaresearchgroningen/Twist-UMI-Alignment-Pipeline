@@ -42,7 +42,7 @@ Examples for this repository: `fix/run-tool-exit-status`, `feat/slurm-job-array`
 - Description in English, based on `assets/pr-template.md`. Fill every section, remove the comments, and tick only what is true.
 - State clearly whether the pipeline output can change ("Behaviour change" section). Nick relies on this to decide whether a Nibbler test is needed.
 - A pull request that changes the behaviour of `twist_umi_preprocess.sh` carries a new version: a "CHANGES IN vX" header block (WHY / FIX n / UNCHANGED ON PURPOSE / KNOWN LIMITS / TESTS), a bumped `SCRIPT_VERSION` and banner, and a QUICK START line. Name the version in the title.
-- Sample IDs, patient labels and read-level IGV dumps never go into a title, a description or a comment.
+- Sample IDs, patient labels and read-level IGV dumps never go into a title, a description or a comment. Neither do results of Nibbler runs: job IDs, node names, `sacct` numbers, log findings, batch outcomes, run dates. The Testing section says only "Tested on Nibbler: passed".
 - Do not merge in the same step that opens the pull request.
 
 ## Merge strategy
@@ -61,7 +61,7 @@ Reason: with a merge commit `git branch -d` works afterwards because the branch 
 ## Files that must never be committed
 
 - Sequencing data: FASTQ, BAM, CRAM and their indexes.
-- Pipeline output and logs: `output*/` directories (such as `output_cHL_batch4_v2.0.17/`), `logs/`, `qc/`, `tmp/`, `.checkpoints/`, `.pipeline.lock`, MultiQC reports, SLURM `.out` and `.err` files.
+- Pipeline output and logs: `output*/` directories (such as `output_<batch>_v<version>/`), `logs/`, `qc/`, `tmp/`, `.checkpoints/`, `.pipeline.lock`, MultiQC reports, SLURM `.out` and `.err` files.
 - Sample sheets (`sample_sheet_*.txt`), anything with sample IDs or patient identifiers, IGV dumps, pseudonymisation keys.
 - Reference data: the genome FASTA and its indexes (`.fai`, `.dict`, bwa / bwa-mem2 index files), dbSNP and other VCFs.
 - Panel BED files (such as the Twist target BED): only if Nick agrees.
