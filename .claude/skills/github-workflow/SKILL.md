@@ -13,7 +13,7 @@ Adapted from the github-workflow skill of the CircuSNV repository (December 2026
 ## Repository facts
 
 - Repository: `nickveltmaat/Twist-UMI-Alignment-Pipeline` (https://github.com/nickveltmaat/Twist-UMI-Alignment-Pipeline), private, default branch `main`, HTTPS remote.
-- Private is not a reason to relax: patient data, sequencing data, sample sheets, sample IDs, credentials and tokens must never end up in a commit, a commit message or a pull request (see also `docs/CLAUDE.md`). There is no `.gitignore` yet, so staging files by name is the only safeguard.
+- Private is not a reason to relax: patient data, sequencing data, sample sheets, sample IDs, credentials and tokens must never end up in a commit, a commit message or a pull request (see also `docs/CLAUDE.md`). The same holds for results of runs and tests on Nibbler (see the rules below). There is no `.gitignore` yet, so staging files by name is the only safeguard.
 - The pipeline is one script, `twist_umi_preprocess.sh`, edited in place; older versions live in git history. A change to pipeline behaviour is a new version: a "CHANGES IN vX" block at the top of the header, a bumped `SCRIPT_VERSION` and banner, and a QUICK START line (rules in `docs/CLAUDE.md`).
 - On Nick's Windows machines `git` runs through Git Bash and `gh` runs through PowerShell (`gh` is not on the Git Bash PATH). Use the right tool for each.
 
@@ -36,6 +36,7 @@ Read only the file that matches the request. Each file is self-contained.
 - **Stage files by name.** Never `git add -A`, `git add .` or wildcards: they pull in data and output by accident.
 - **Do not change permissions.** Never edit `.claude/settings.json` or `.claude/settings.local.json` on your own, never suggest "always allow", and never run `gh auth`, `gh api`, `gh secret` or `gh repo delete`. Those are Nick's to do.
 - **Never merge before the test result is in.** Merge only after Nick says the Nibbler test passed, or after Nick confirms the change cannot affect pipeline behaviour (documentation or configuration only).
+- **Nibbler stays on Nibbler.** Results of runs and tests on the cluster never go into a file, a commit message, a pull request or a comment: no job IDs, node names, `sacct` numbers, findings from logs, batch outcomes or run dates. What Nick pastes stays in the chat. A pull request says only that the Nibbler test passed, on Nick's word. Texts in the repository explain a problem from the code, not from what a run showed.
 - **If something is refused or fails, stop.** Report the command and the error. Do not look for a workaround: a refusal means a rule did its job, or something is wrong that Nick should see.
 - **No history rewriting.** No force-push, `reset --hard`, `clean` or rebase, and no amending of commits that are already pushed, unless Nick explicitly asks.
 

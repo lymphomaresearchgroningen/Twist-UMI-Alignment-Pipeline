@@ -1,6 +1,6 @@
 # Handoff to the Nibbler cluster
 
-Claude has no access to the Nibbler cluster. Nick runs the test there himself. Claude's job is to give him exact commands for the branch at hand and to interpret what he brings back. That keeps credentials and data on the cluster and out of this session.
+Claude has no access to the Nibbler cluster. Nick runs the test there himself. Claude's job is to give him exact commands for the branch at hand and to interpret what he brings back. That keeps credentials and data on the cluster and out of this session. The results Nick brings back stay in the chat: they never go into the repository, a commit message, a pull request or a comment (`SKILL.md`, "Nibbler stays on Nibbler").
 
 ## Contents
 
@@ -69,7 +69,7 @@ Useful and safe to share:
 - counts and summaries (MultiQC numbers, the `FAILED:` lines, a diff summary against an earlier run);
 - the log of a sample that failed.
 
-The logs of this pipeline contain the sample IDs from the sample sheet. They can come along in what Nick pastes, but they never go into the repository, a commit message or a pull request. Not to be pasted: raw sequencing data, read-level dumps of patient samples, patient names or hospital patient numbers. The UMCG code of conduct for the cluster only allows pseudonymised or anonymised data and no identifiers. If Nick pastes something that looks like a direct patient identifier, say so and ask him to leave it out.
+The logs of this pipeline contain the sample IDs from the sample sheet. They can come along in what Nick pastes. Everything Nick pastes (sample IDs, job IDs, node names, `sacct` lines, log lines) stays in the chat and never goes into the repository, a commit message, a pull request or a comment. Not to be pasted: raw sequencing data, read-level dumps of patient samples, patient names or hospital patient numbers. The UMCG code of conduct for the cluster only allows pseudonymised or anonymised data and no identifiers. If Nick pastes something that looks like a direct patient identifier, say so and ask him to leave it out.
 
 ## Rules for anything written for Nibbler
 
@@ -83,6 +83,6 @@ These come from the cluster documentation and from errors seen earlier:
 
 ## After the result
 
-- Test passed: tell Nick the pull request can be merged and that `/github-workflow merge <number>` does it.
+- Test passed: tick "Tested on Nibbler: passed" in the pull request, with nothing added (no job IDs, numbers or log findings). Tell Nick the pull request can be merged and that `/github-workflow merge <number>` does it.
 - Test failed: analyse the pasted output, fix on the same branch with a new commit, push, and give Nick the commands again (with `git pull` on the cluster).
-- Output differs from an earlier run: do not call it a failure or a success on your own. Describe the differences and let Nick decide whether the new behaviour is intended, then record that in the pull request.
+- Output differs from an earlier run: do not call it a failure or a success on your own. Describe the differences and let Nick decide whether the new behaviour is intended, then record his decision in the pull request in one sentence, without the numbers or the differences themselves.
