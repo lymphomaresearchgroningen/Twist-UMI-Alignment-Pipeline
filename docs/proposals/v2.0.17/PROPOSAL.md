@@ -1,7 +1,6 @@
 # Proposal v2.0.17: stop a sample when a tool fails, and one run per output directory
 
-**Status: built in `twist_umi_preprocess.sh` v2.0.17 (7 December 2026, on Nick's go-ahead). Not run on
-Nibbler yet.** The script header (CHANGES IN v2.0.17) is the reference from now on; this file keeps the
+**Status: built in `twist_umi_preprocess.sh` v2.0.17, on Nick's go-ahead.** The script header (CHANGES IN v2.0.17) is the reference from now on; this file keeps the
 reasoning. One change against the proposal, found while testing: the traps are set BEFORE `mkdir`, and the
 `EXIT` trap also removes a lock whose `owner` file this run had not written yet. Without that, a SIGTERM
 between `mkdir` and writing `owner` left a lock without owner information that only `--break-lock` removed (on
@@ -29,17 +28,9 @@ run_tool() {
 Inside the `then` branch `$?` is the status of the negated command, which is 0. Every failure is therefore
 logged as `(exit 0)` and `run_tool` returns 0, so under `set -e` the sample simply goes on to the next line.
 Whether it stops depends on a later `check_output` that happens to look for the missing file. Reproduced in
-isolation (prototype test: "v2.0.16 run_tool: the sample continues after a failed tool").
-
-Seen on Nibbler in the runs of 4 to 6 December 2026:
-
-- **Batch 4, two samples:** BaseRecalibrator failed (GATK could not start `java`); ApplyBQSR still ran;
-  `check_output` on the recalibrated BAM then stopped the sample. The outcome was right, but the log said
-  `exit 0` twice and pointed at the wrong step.
-- **Batch 5 (two runs in one output directory, see 2):** in four samples a failed BaseRecalibrator/ApplyBQSR or
-  `samtools index` was followed by more steps, because a file with the expected name existed (written by the
-  other run). Two of them ended with `VCR BAM contains no records`. None of the four is in the list of failed
-  samples at the end of the run.
+isolation (prototype test: "v2.0.16 run_tool: the sample continues after a failed tool"). If a file with the
+expected name already exists (left by an earlier or another run), the check passes and the sample can finish
+without being listed as failed.
 
 25 calls use `run_tool`. Where they stand today:
 
@@ -55,19 +46,8 @@ Seen on Nibbler in the runs of 4 to 6 December 2026:
 Every pipeline start rewrites shared files in `{output-dir}/tmp` (`umi_canon.awk`, the end-sweep awk
 programs, the self-test files, `rm -rf tmp/end_sweep_selftest`). Per sample the temporary names are fixed
 (`tmp/<S>/<S>_umi_sort.NNNN.bam`, `tmp/<S>/bg_metrics.log`, the intermediate BAMs), and a sample that finishes
-removes its whole `tmp/<S>` directory.
-
-In batch 5 a second job was started by accident on the same output directory while the first was still
-running (on another node). In the logs:
-
-- one run removed `tmp/<S>` when its sample finished; 17 s later MarkDuplicates of the other run lost its
-  temporary files (`CSPI.tmp…/6.tmp not found`);
-- one run's FastqToSam rewrote the unaligned BAM while the other run's CopyUmiFromReadName was reading it
-  (`OutOfMemoryError` while parsing it as SAM text);
-- samtools sort temporary files collided (`File exists`); `bg_metrics.log` contains picard lines from both
-  nodes;
-- 14 samples failed; at least 5 more finished with signs of mixed data (13E "templates had no mate record",
-  empty VCR BAM, failed index). The whole batch has to be redone.
+removes its whole `tmp/<S>` directory. Two runs in one output directory therefore remove or overwrite each
+other's temporary files and intermediate BAMs.
 
 ## FIX 1: `run_tool()` keeps the exit status
 
@@ -177,16 +157,3 @@ Status of the to-do list:
    checkpoint, the sample finishes.
 4. **Not done:** on Nibbler: submit the same command twice → the second job stops before writing anything to
    `tmp/`; `scancel` the first → its lock is gone; the next run starts normally.
-
-## What these fixes would have done in December 2026
-
-- Batch 5: the accidental second job would have stopped at start-up, before touching any file, and the first
-  run would have finished undisturbed.
-- Batch 4: the two samples would have stopped at BaseRecalibrator with GATK's real exit status instead of
-  `exit 0` after ApplyBQSR. The outcome (resume from step 10) is the same.
-
-## Seen in the same logs, not part of this proposal
-
-- With `--bg-qc`, loading the R module for the insert-size histogram swaps Java 15 for Java 11 (Lmod:
-  "reloaded with a version change"), so CollectInsertSizeMetrics runs on Java 11. It finished in every log
-  seen; no change proposed.

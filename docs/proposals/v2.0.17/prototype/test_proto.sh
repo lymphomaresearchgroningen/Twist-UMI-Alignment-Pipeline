@@ -78,29 +78,29 @@ has   "... with a warning that names the reason" "$out" "the process no longer e
 
 S="$W/stub"; mkdir -p "$S"
 printf '#!/usr/bin/env bash\ncat "$(dirname "$0")/sacct_state" 2>/dev/null\n' > "$S/sacct"; chmod +x "$S/sacct"
-mk_lock() { mkdir -p "$1/.pipeline.lock"; printf 'host\t%s\npid\t%s\njob\t%s\nstarted\t%s\n' "$2" "$3" "$4" "2026-12-05T08:00:00" > "$1/.pipeline.lock/owner"; }
+mk_lock() { mkdir -p "$1/.pipeline.lock"; printf 'host\t%s\npid\t%s\njob\t%s\nstarted\t%s\n' "$2" "$3" "$4" "2000-01-01T08:00:00" > "$1/.pipeline.lock/owner"; }
 
-D="$W/out6"; mk_lock "$D" nb-node-a03 4242 9258116
+D="$W/out6"; mk_lock "$D" node-x 4242 1001
 echo RUNNING > "$S/sacct_state"
-out=$(PATH="$S:$PATH" SLURM_JOB_ID=9258124 bash "$R" "$D" ok 2>&1); rc=$?
+out=$(PATH="$S:$PATH" SLURM_JOB_ID=1002 bash "$R" "$D" ok 2>&1); rc=$?
 check "owner job RUNNING (sacct), other node: refused" "$rc" "1"
 has   "... reason shown" "$out" "sacct says RUNNING"
 echo "CANCELLED by 12345" > "$S/sacct_state"
-out=$(PATH="$S:$PATH" SLURM_JOB_ID=9258124 bash "$R" "$D" ok 2>&1); rc=$?
+out=$(PATH="$S:$PATH" SLURM_JOB_ID=1002 bash "$R" "$D" ok 2>&1); rc=$?
 check "owner job CANCELLED (sacct): lock removed, run accepted" "$rc" "0"
 has   "... reason shown" "$out" "sacct says CANCELLED"
 
-D="$W/out7"; mk_lock "$D" nb-node-a03 4242 9258116
+D="$W/out7"; mk_lock "$D" node-x 4242 1001
 : > "$S/sacct_state"
-out=$(PATH="$S:$PATH" SLURM_JOB_ID=9258124 bash "$R" "$D" ok 2>&1); rc=$?
+out=$(PATH="$S:$PATH" SLURM_JOB_ID=1002 bash "$R" "$D" ok 2>&1); rc=$?
 check "sacct gives nothing, owner on another node: refused" "$rc" "1"
 has   "... reason shown" "$out" "cannot be checked"
-out=$(PATH="$S:$PATH" SLURM_JOB_ID=9258124 BREAK_LOCK=true bash "$R" "$D" ok 2>&1); rc=$?
+out=$(PATH="$S:$PATH" SLURM_JOB_ID=1002 BREAK_LOCK=true bash "$R" "$D" ok 2>&1); rc=$?
 check "--break-lock: lock removed, run accepted" "$rc" "0"
 has   "... says so" "$out" "--break-lock"
 
-D="$W/out8"; mk_lock "$D" nb-node-a03 4242 9258116
-out=$(PATH="$S:$PATH" SLURM_JOB_ID=9258116 bash "$R" "$D" ok 2>&1); rc=$?
+D="$W/out8"; mk_lock "$D" node-x 4242 1001
+out=$(PATH="$S:$PATH" SLURM_JOB_ID=1001 bash "$R" "$D" ok 2>&1); rc=$?
 check "same SLURM job id (job requeued): accepted" "$rc" "0"
 
 D="$W/out9"; mkdir -p "$D/.pipeline.lock"

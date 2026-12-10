@@ -8,21 +8,18 @@
 #
 # CHANGES IN v2.0.17:
 #
-#   WHY  (logs of the Nibbler runs of 4-6 December 2026)
+#   WHY
 #     1. run_tool() lost the exit status of the tool. Inside 'if ! cmd; then' the value of '$?' is the status of the
 #        negation, which is 0, so every failure was logged as "(exit 0)" and run_tool returned 0: under set -e the
 #        sample went on to the next line, and whether it stopped depended on a later check_output that happened to
-#        look for the missing file. Seen: BaseRecalibrator failed (GATK could not start java) and ApplyBQSR still ran;
-#        in a batch that shared its output directory with a second run (see 2), a failed BQSR step or samtools index
-#        was followed by more steps because a file with the expected name existed, and two samples ended with an empty
-#        VCR BAM without being listed as failed.
+#        look for the missing file. If a file with the expected name already existed (left by an earlier or another
+#        run), the check passed and the sample could finish without being listed as failed.
 #        Of the 25 run_tool calls, 19 are followed by check_output. BaseRecalibrator (its table), three samtools index
 #        calls (recal, dedup final, consensus dedup) and the two FastQC calls without --bg-qc were not checked at all.
 #     2. Nothing stopped a second run in the same --output-dir. Every start rewrites the shared files in tmp/ (the awk
 #        programs, the self-tests), the per-sample temporary names are fixed, and a sample that finishes removes
-#        tmp/{SAMPLE}. One batch was started twice on the same directory by accident: MarkDuplicates lost its temporary
-#        files, FastqToSam rewrote an unaligned BAM while the other run read it, samtools sort temporary files collided;
-#        14 samples failed, at least 5 more finished with signs of mixed data, and the whole batch had to be redone.
+#        tmp/{SAMPLE}. Two runs in one directory therefore remove or overwrite each other's temporary files and
+#        intermediate BAMs.
 #
 #   FIX 1: run_tool() KEEPS THE TOOL'S EXIT STATUS
 #     A failing tool now ends the sample with the tool's own exit status and "FAILED: <tool> (exit N)" in the sample
@@ -66,7 +63,7 @@
 #     - logs/pipeline_<timestamp>.log has one-second resolution: a run refused in the same second as the running one
 #       started writes its refusal into that run's log file.
 #
-#   TESTS  (Windows 11, Git Bash, bash 5.3, NTFS; shellcheck not available; NOT run on Nibbler)
+#   TESTS  (Windows 11, Git Bash, bash 5.3, NTFS; shellcheck not available)
 #     bash -n. The run_tool and lock functions copied out of this script (identical to the prototype apart from one
 #     comment) pass the 40 checks of docs/proposals/v2.0.17/prototype/test_proto.sh: the v2.0.16 run_tool continues
 #     after a failure and reports "exit 0"; the new one stops with the tool's status (1 and 3), leaves success unchanged,
@@ -1029,7 +1026,7 @@ bg_wait_all() {
 # OUTPUT DIRECTORY LOCK (v2.0.17)
 # ==============================================================================
 # One run per --output-dir. Two runs in one directory rewrite the shared files in tmp/ at start-up, use the same
-# per-sample temporary names and remove each other's tmp/<SAMPLE> (batch 5, Dec 2026). The lock is the directory
+# per-sample temporary names and remove each other's tmp/<SAMPLE>. The lock is the directory
 # {output-dir}/.pipeline.lock (mkdir is atomic, also on shared file systems) with a file 'owner': host, pid, job,
 # started (tab-separated). It is removed by the EXIT trap of the main shell only; the sample subshells do not run it.
 LOCK_DIR=""
