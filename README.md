@@ -169,6 +169,23 @@ sbatch --partition=cpu_r6515 --cpus-per-task=60 --mem=450G --time=24:00:00 \
   --cleanup-intermediate
 ```
 
+### SLURM job array: one task per sample (recommended for many samples)
+
+`slurm/submit_twist_array.sh` runs the unchanged pipeline as a job array (one sample per task, each in its own
+output directory), profiles CPU, memory and I/O per pipeline step, and adds a finalize job that makes one MultiQC
+report over all samples. Start with a small pilot to measure what a sample needs:
+
+```bash
+bash slurm/submit_twist_array.sh \
+  --run-dir /groups/<group>/tmp02/projects/<run> --sample-sheet samples.txt --pilot 4 \
+  --cpus 8 --mem 64G --time 24:00:00 --java-mem 8g -- \
+  --input-dir /path/to/fastqs --reference /path/to/hg38.fasta --target-bed /path/to/panel.target.bed \
+  --mode dedup --vcr --bg-qc --cleanup-intermediate
+```
+
+See [docs/SLURM_ARRAY.md](docs/SLURM_ARRAY.md) for the full run, resume (`--skip-done`), the resource profile and
+`slurm/sacct_report.sh` (CPU and memory efficiency of any finished job).
+
 ### Deduplication mode with BQSR and error-rate analysis
 
 ```bash
