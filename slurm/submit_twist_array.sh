@@ -35,7 +35,9 @@
 #   --run-dir DIR            run directory; on Nibbler it must lie under /groups/<group>/tmp*/  [required]
 #   --sample-sheet FILE      one sample ID per line, as for the pipeline                           [required]
 #   --pipeline FILE          pipeline script                              [<repo>/twist_umi_preprocess.sh]
-#   --estimates FILE         stage_estimates.tsv of an earlier run: memory and time per stage
+#   --estimates FILE         stage_estimates.tsv of an earlier run: memory and time per stage. An estimate made
+#                            with more CPUs than requested now gets proportionally more time; one made with
+#                            fewer CPUs does not lower the memory below the default (threads need memory)
 #   --stage NAME,CPUS[,MEM[,TIME]]   resources of one stage (trim, prep, align, post); empty fields keep the
 #                            estimate or default, e.g. --stage align,16  or  --stage post,,40G,12:00:00
 #                            defaults: trim 32 CPUs 8G | prep 4 CPUs java-mem+6G | align 32 CPUs 32G |
@@ -83,12 +85,10 @@ SBATCH_EXTRA=()
 STAGE_OVERRIDES=()
 PIPELINE_ARGS=()
 
-# stage table: name, last step (--stop-after; empty = to the end), CPUs, whether the stage's main tool scales with
-# CPUs (its time is then scaled when an estimate was measured with more CPUs than requested now)
+# stage table: name, last step (--stop-after; empty = to the end), CPUs
 STAGES=(trim prep align post)
 declare -A ST_STOP=([trim]=03 [prep]=07 [align]=08 [post]="")
 declare -A ST_CPUS=([trim]=32 [prep]=4 [align]=32 [post]=4)
-declare -A ST_THREADED=([trim]=1 [prep]=0 [align]=1 [post]=0)
 declare -A ST_MEM=() ST_TIME=() ST_SRC=()
 
 die()  { printf '[submit] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -309,14 +309,27 @@ if [[ "$SINGLE_JOB" != true ]]; then
             # stage  hours_per_gb  cpus  peak_mem_gb  samples
             read -r _hpg _ecpu _peak < <(awk -F'\t' -v s="$st" '!/^#/ && $1 == s { print $2, $3, $4; f = 1; exit } END { if (!f) print "", "", "" }' "$ESTIMATES") || true
             if [[ -z "${_hpg:-}" ]]; then warn "--estimates: no line for stage '${st}': default kept"; continue; fi
-            # memory: measured peak + 25 % + 1 GB, not below the floor
-            ST_MEM[$st]="$(awk -v p="$_peak" -v f="$(mem_floor "$st")" 'BEGIN { m = p * 1.25 + 1; m = (m == int(m)) ? m : int(m) + 1; if (m < f) m = f; printf "%dG", m }')"
-            # time: hours/GB x largest GB x 1.5 + 30 min; a threaded stage measured with more CPUs than now takes longer
-            if [[ "$MAX_GB" != "0.000" ]]; then
-                _scale="$(awk -v e="$_ecpu" -v c="${ST_CPUS[$st]}" -v t="${ST_THREADED[$st]}" 'BEGIN { r = (t == 1 && e > c) ? e / c : 1; print r }')"
-                ST_TIME[$st]="$(fmt_time "$(awk -v h="$_hpg" -v g="$MAX_GB" -v r="$_scale" 'BEGIN { print h * g * r * 1.5 + 0.5 }')")"
-            fi
+            # An estimate measured with a different number of CPUs is used on the safe side:
+            #   fewer CPUs now: the time grows in proportion (as if every step used all CPUs);
+            #   more CPUs now:  the memory is not lowered below the default (cutadapt starts a worker per core,
+            #                   samtools sort takes 768 MB per thread, the aligner needs memory per thread).
             ST_SRC[$st]="estimate"
+            _ecpu="${_ecpu:-0}"; [[ "$_ecpu" =~ ^[0-9]+$ ]] || _ecpu=0
+            # memory: measured peak + 25 % + 1 GB, not below the floor
+            _mfloor="$(mem_floor "$st")"
+            if (( _ecpu > 0 && _ecpu < ${ST_CPUS[$st]} )); then
+                _mdef="${ST_MEM[$st]%G}"; (( _mdef > _mfloor )) && _mfloor="$_mdef"
+                ST_SRC[$st]+="; measured with ${_ecpu} CPUs: memory not below the default"
+            fi
+            ST_MEM[$st]="$(awk -v p="$_peak" -v f="$_mfloor" 'BEGIN { m = p * 1.25 + 1; m = (m == int(m)) ? m : int(m) + 1; if (m < f) m = f; printf "%dG", m }')"
+            # time: hours/GB x largest GB x CPU factor x 1.5 + 30 min
+            if [[ "$MAX_GB" != "0.000" ]]; then
+                _scale="$(awk -v e="$_ecpu" -v c="${ST_CPUS[$st]}" 'BEGIN { r = (e > c) ? e / c : 1; print r }')"
+                ST_TIME[$st]="$(fmt_time "$(awk -v h="$_hpg" -v g="$MAX_GB" -v r="$_scale" 'BEGIN { print h * g * r * 1.5 + 0.5 }')")"
+                if (( _ecpu > ${ST_CPUS[$st]} )); then
+                    ST_SRC[$st]+="; measured with ${_ecpu} CPUs: time x $(awk -v r="$_scale" 'BEGIN { printf "%.2f", r }')"
+                fi
+            fi
         done
     fi
     if (( ${#OV_MEM[@]} > 0 ));  then for st in "${!OV_MEM[@]}";  do ST_MEM[$st]="${OV_MEM[$st]}";   ST_SRC[$st]="--stage"; done; fi

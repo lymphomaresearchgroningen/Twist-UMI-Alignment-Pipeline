@@ -35,10 +35,12 @@
 #     trim (01-03, --stop-after 03, 32 CPUs), prep (04-07, --stop-after 07, 4 CPUs), align (08, --stop-after 08,
 #     32 CPUs), post (09-24, 4 CPUs, more memory): one job array per stage, task i of each stage waiting for task i
 #     of the previous one (--dependency=aftercorr). Memory and time per stage come from the profile of an earlier
-#     run (stage_estimates.tsv, per GB of FASTQ; --estimates) or from defaults that are assumptions. --single-job
-#     keeps the one-job-per-sample mode. The finalize job reads the stage of every sample's last task: OK means all
-#     steps are done. It now picks the newest profile per task label instead of 'ls -t' on a glob, which with
-#     nullglob listed the current directory for a sample without a profile.
+#     run (stage_estimates.tsv, per GB of FASTQ; --estimates) or from defaults that are assumptions. An estimate
+#     made with more CPUs than requested gets proportionally more time; one made with fewer CPUs does not lower
+#     the memory below the default (cutadapt, samtools sort and the aligner need more memory with more threads).
+#     --single-job keeps the one-job-per-sample mode. The finalize job reads the stage of every sample's last
+#     task: OK means all steps are done. It now picks the newest profile per task label instead of 'ls -t' on a
+#     glob, which with nullglob listed the current directory for a sample without a profile.
 #
 #   UNCHANGED ON PURPOSE
 #     Without --stop-after the pipeline runs all steps as in v2.0.18. Records, tools, tool options, step order and
@@ -56,7 +58,7 @@
 #
 #   TESTS  (Windows 11, Git Bash, bash 5.3; shellcheck not available)
 #     bash -n on this script and the slurm/ scripts. With a stub 'module', fake reference, index, BED and FASTQ files
-#     and stub sbatch / sacct / multiqc (86 new checks, all passed; one check corrected for Git Bash, where ln -s
+#     and stub sbatch / sacct / multiqc (88 new checks, all passed; one check corrected for Git Bash, where ln -s
 #     makes a copy):
 #     - --stop-after 05: stops before the output directory exists. --help lists the option.
 #     - a copy of this script with the tools and node checks stubbed, one sample through --stop-after 03, 07, 08 and
@@ -68,9 +70,10 @@
 #     - slurm/: a staged dry run makes four arrays (32 / 4 / 32 / 4 CPUs) linked with aftercorr and a finalize job
 #       with afterany on all four; --cpus in the staged mode, --stop-after after '--', an unknown --stage and --stage
 #       with --single-job are refused; --single-job makes one array as before; --estimates (fake values) and --stage
-#       give the expected memory and time; tasks pass --stop-after per stage and record the stage; finalize marks a
-#       sample OK only after the post stage (STOPPED and no final_bams link otherwise), runs sacct over all four
-#       arrays and makes no profile summary when there are no profiles; --skip-done resubmits a stopped sample.
+#       give the expected memory and time, also when the estimate was made with other CPU counts; tasks pass
+#       --stop-after per stage and record the stage; finalize marks a sample OK only after the post stage (STOPPED
+#       and no final_bams link otherwise), runs sacct over all four arrays and makes no profile summary when there
+#       are no profiles; --skip-done resubmits a stopped sample.
 #     - stage_estimates.sh on fake profile tables of a staged run and of a one-job run: the expected hours per GB,
 #       CPUs and memory peaks; a sample without a FASTQ size is left out; submit accepts its output.
 #     - the 66 checks of v2.0.18 pass on this version (version strings updated, staged mode as the default).

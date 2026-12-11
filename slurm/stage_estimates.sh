@@ -20,8 +20,8 @@
 # Output (tab-separated, '#' lines are comments):
 #   stage  hours_per_gb  cpus  peak_mem_gb  samples
 #   hours_per_gb  highest over the samples of (wall time of the stage / GB of FASTQ)
-#   cpus          highest number of CPUs a profiled task of that stage had (submit scales the time of trim and
-#                 align up when fewer CPUs are requested)
+#   cpus          highest number of CPUs a profiled task of that stage had (submit gives more time when fewer
+#                 CPUs are requested, and no less memory than its default when more are requested)
 #   peak_mem_gb   highest memory peak of the stage over the samples (page cache not included)
 # Samples without a known FASTQ size are left out (listed on stderr).
 # ==============================================================================

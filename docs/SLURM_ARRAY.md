@@ -99,8 +99,12 @@ The defaults are assumptions, not measurements: 24:00:00 per stage, memory as in
 - memory = highest peak of that stage x 1.25 + 1 GB, at least a floor per stage (trim 2G, prep java-mem + 2G,
   align 8G + 1G per 2 CPUs (at most 18G), post java-mem + 4G);
 - time = hours per GB FASTQ x the FASTQ size (R1+R2) of the largest sample of this submission x 1.5 + 0.5 h,
-  rounded up to 15 minutes, at least 1 hour. For trim and align the time is scaled up when the estimate was made
-  with more CPUs than requested now (it is not scaled down when more CPUs are requested).
+  rounded up to 15 minutes, at least 1 hour.
+- an estimate made with a different number of CPUs than requested now is used on the safe side. Made with more
+  CPUs: the time grows in proportion (as if every step used all CPUs). Made with fewer CPUs: the memory is not
+  lowered below the default, because the threaded tools need more memory with more threads (cutadapt starts a
+  worker per core, `samtools sort` takes 768 MB per thread, the aligner needs memory per thread). The time is
+  not lowered either. An estimate from a staged run with the same CPUs needs neither correction.
 
 `--stage NAME,CPUS[,MEM[,TIME]]` overrides one stage, e.g. `--stage align,16` or
 `--stage post,,40G,12:00:00` (empty fields keep the estimate or default). The submit script prints each value
