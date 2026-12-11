@@ -1,10 +1,81 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_preprocess.sh                                              v2.0.18
+# twist_umi_preprocess.sh                                              v2.0.19
 #
 # FASTQ (demultiplexed, PE150) -> consensus OR UMI-aware-deduplicated BAM
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
 # AUTHOR:   Nick Veltmaat
+#
+# CHANGES IN v2.0.19:
+#
+#   WHY
+#     The tools of one sample need very different resources. cutadapt (step 03) and the aligner (step 08) use all the
+#     threads they get; FastQC, FastqToSam, the UMI extraction and SamToFastq (steps 04-07) use one or two; 09-24 are
+#     mostly single-threaded Java, with several JVMs at the same time under --bg-qc. A job that runs all steps of a
+#     sample has to request the most cores and the most memory for its whole wall time, so most of its cores sit
+#     idle outside steps 03 and 08. Split into stages, each stage can request what its own tools use.
+#
+#   CHANGE 1: --stop-after STEP   (new; STEP = 03, 07 or 08)
+#     Every sample stops after that step; the run then ends as usual (summary, lock released, exit 0). A later run
+#     without --stop-after (or with a later one) skips the finished steps by their checkpoints and goes on, in the
+#     same --output-dir. The three points are the places where no background job of the sample is running: after the
+#     02+03 block, after step 07 (before the step-07b FastQC starts) and after step 08 (before the background
+#     samtools stats of step 08b starts). Any other value stops the run before the output directory is touched.
+#
+#   CHANGE 2: the UMI mode of step 06 is kept in its checkpoint   (fix)
+#     Step 13D gives MarkDuplicates READ_NAME_REGEX=null when the sample's UMIs are in the read header. That mode
+#     was set only when step 06 ran in the same run, so a run that resumed after step 06 (a restart, and now every
+#     later stage) always used "header": for inline-UMI samples optical-duplicate detection was then switched off.
+#     That changes READ_PAIR_OPTICAL_DUPLICATES and ESTIMATED_LIBRARY_SIZE in the markdup metrics, not the records
+#     (REMOVE_DUPLICATES=true removes optical and other duplicates alike). Step 06 now writes the mode into its
+#     checkpoint file; a resumed run reads it back. A checkpoint of an older version has no mode: then an explicit
+#     --umi-mode header/inline is used, and with --umi-mode auto "header" as before, with a warning.
+#
+#   CHANGE 3: slurm/ runs a sample in four stages   (wrapper, not the pipeline)
+#     trim (01-03, --stop-after 03, 32 CPUs), prep (04-07, --stop-after 07, 4 CPUs), align (08, --stop-after 08,
+#     32 CPUs), post (09-24, 4 CPUs, more memory): one job array per stage, task i of each stage waiting for task i
+#     of the previous one (--dependency=aftercorr). Memory and time per stage come from the profile of an earlier
+#     run (stage_estimates.tsv, per GB of FASTQ; --estimates) or from defaults that are assumptions. --single-job
+#     keeps the one-job-per-sample mode. The finalize job reads the stage of every sample's last task: OK means all
+#     steps are done. It now picks the newest profile per task label instead of 'ls -t' on a glob, which with
+#     nullglob listed the current directory for a sample without a profile.
+#
+#   UNCHANGED ON PURPOSE
+#     Without --stop-after the pipeline runs all steps as in v2.0.18. Records, tools, tool options, step order and
+#     the checkpoints themselves (only the content of the step-06 checkpoint file is new). The stages together run
+#     the same steps with the same options as one run; only --threads differs per stage, as it can between runs.
+#
+#   KNOWN LIMITS
+#     - Only 03, 07 and 08. Stopping elsewhere would leave a background job running or split a block of steps.
+#     - Every stage starts the pipeline again: module loads, input checks and the start-up self-tests per stage.
+#     - Without --no-run-files a run with --stop-after makes its MultiQC report over the QC made so far.
+#     - Consensus mode aligns a second time in steps 14-18, which fall in the post stage with 4 CPUs (slurm/:
+#       --stage post,16).
+#     - slurm/: that a failing task cancels only the later stages of its own sample is how SLURM documents
+#       aftercorr with --kill-on-invalid-dep; it was not tried out with a failing task here.
+#
+#   TESTS  (Windows 11, Git Bash, bash 5.3; shellcheck not available)
+#     bash -n on this script and the slurm/ scripts. With a stub 'module', fake reference, index, BED and FASTQ files
+#     and stub sbatch / sacct / multiqc (86 new checks, all passed; one check corrected for Git Bash, where ln -s
+#     makes a copy):
+#     - --stop-after 05: stops before the output directory exists. --help lists the option.
+#     - a copy of this script with the tools and node checks stubbed, one sample through --stop-after 03, 07, 08 and
+#       then a run without it: each stage runs only its own steps, exits 0 and releases the lock; the step-07b and
+#       08b background jobs do not start in the stage that stops before them; the aligner runs once; the last run
+#       completes. Step 13D gets the UMI mode of step 06 (inline). With a step-06 checkpoint without the mode:
+#       --umi-mode auto gives "header" with a warning, --umi-mode inline gives inline. A run without --stop-after
+#       runs all steps as before.
+#     - slurm/: a staged dry run makes four arrays (32 / 4 / 32 / 4 CPUs) linked with aftercorr and a finalize job
+#       with afterany on all four; --cpus in the staged mode, --stop-after after '--', an unknown --stage and --stage
+#       with --single-job are refused; --single-job makes one array as before; --estimates (fake values) and --stage
+#       give the expected memory and time; tasks pass --stop-after per stage and record the stage; finalize marks a
+#       sample OK only after the post stage (STOPPED and no final_bams link otherwise), runs sacct over all four
+#       arrays and makes no profile summary when there are no profiles; --skip-done resubmits a stopped sample.
+#     - stage_estimates.sh on fake profile tables of a staged run and of a one-job run: the expected hours per GB,
+#       CPUs and memory peaks; a sample without a FASTQ size is left out; submit accepts its output.
+#     - the 66 checks of v2.0.18 pass on this version (version strings updated, staged mode as the default).
+#     Not tested: a real run (the tools, Nibbler's module system, records unchanged), SLURM's aftercorr and
+#     --kill-on-invalid-dep, and the time limits --estimates computes for real samples.
 #
 # CHANGES IN v2.0.18:
 #
@@ -829,6 +900,14 @@
 #   sbatch ... --mode dedup --error-rate \
 #     --known-sites /path/to/Homo_sapiens_assembly38.dbsnp138.vcf.gz
 #
+# QUICK START (v2.0.19: one sample in stages, each its own job with its own resources):
+#   ... --stop-after 03     steps 01-03 (trimming; cutadapt uses all --threads)
+#   ... --stop-after 07     steps 04-07 (unaligned BAM, UMIs, back to FASTQ; few cores)
+#   ... --stop-after 08     step 08 (alignment; the aligner uses all --threads)
+#   ...                     steps 09-24 (same command without --stop-after)
+#   Same arguments and --output-dir every time; each run continues from the checkpoints. The job-array wrapper
+#   (slurm/submit_twist_array.sh) does this by default, with one job array per stage.
+#
 # QUICK START (v2.0.18: run files once per run; only relevant for runs that are part of a larger run):
 #   Normal runs need nothing: the flowchart and the MultiQC report are made as before. The job-array wrapper
 #   (slurm/submit_twist_array.sh) passes --no-run-files to every sample and makes them once with --run-files-only.
@@ -879,7 +958,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.18"
+readonly SCRIPT_VERSION="2.0.19"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
@@ -933,6 +1012,7 @@ FORCE=false
 BREAK_LOCK=false            # v2.0.17: remove an existing output-directory lock without checking its owner
 NO_RUN_FILES=false          # v2.0.18: skip the run-level files (flowchart, MultiQC config + report)
 RUN_FILES_ONLY=false        # v2.0.18: make only the run-level files, then stop
+STOP_AFTER=""               # v2.0.19: 03 | 07 | 08: stop every sample after that step (one stage of a staged run)
 
 # -- Aligner (v2.0.13) ---------------------------------------------------------
 ALIGNER="auto"            # auto | bwa-mem2 | bwa   (auto: bwa-mem2 if usable, else bwa)
@@ -1031,6 +1111,14 @@ do_intermediate_cleanup() {
         rm -f "$f" "${f%.bam}.bai" "${f}.bai"
         log "    Removed: $(basename "$f") [${sz}]"
     done
+}
+
+# v2.0.19: --stop-after. True (and logged) when this sample's run ends after step $2; process_sample then returns.
+# Called only where no background job of an earlier step is running; the next stage resumes from the checkpoints.
+_stop_here() {
+    [[ -n "$STOP_AFTER" && "$STOP_AFTER" == "$2" ]] || return 1
+    step "[${1}] STOPPED after step ${2} (--stop-after); a run without it continues from the checkpoints"
+    return 0
 }
 
 # ==============================================================================
@@ -1233,6 +1321,11 @@ OPTIONAL
   --run-files-only    (v2.0.18) Make only those files in --output-dir (pipeline_flowchart.md,
                       pipeline_flowchart.html, qc/multiqc_config.yaml) and stop: no samples,
                       no MultiQC. Needs the same arguments as the samples' runs
+  --stop-after STEP   (v2.0.19) Stop every sample after step 03 (trimming), 07 (unaligned BAM
+                      and UMIs, back to FASTQ) or 08 (alignment). A run with the same
+                      arguments and without --stop-after (or with a later step) continues
+                      from the checkpoints. Lets each part run as its own job with its own
+                      resources (the staged mode of slurm/submit_twist_array.sh)
   --base-modules STR  Space-separated extra modules to load first
 
 ALIGNER  (v2.0.13)
@@ -1400,6 +1493,7 @@ parse_args() {
             --break-lock)            BREAK_LOCK=true;             shift   ;;
             --no-run-files)          NO_RUN_FILES=true;           shift   ;;
             --run-files-only)        RUN_FILES_ONLY=true;         shift   ;;
+            --stop-after)            STOP_AFTER="$2";             shift 2 ;;
             --base-modules)          BASE_MODULES="$2";           shift 2 ;;
             --mod-bwa)               MOD_BWA="$2";                shift 2 ;;
             --mod-samtools)          MOD_SAMTOOLS="$2";           shift 2 ;;
@@ -1417,6 +1511,9 @@ parse_args() {
     # v2.0.18: checked here, before the output directory or its lock is made
     [[ "$NO_RUN_FILES" == true && "$RUN_FILES_ONLY" == true ]] \
         && die "--no-run-files and --run-files-only exclude each other"
+    # v2.0.19: only where no background job of an earlier step is running
+    [[ -z "$STOP_AFTER" || "$STOP_AFTER" == "03" || "$STOP_AFTER" == "07" || "$STOP_AFTER" == "08" ]] \
+        || die "--stop-after must be 03, 07 or 08 (got: '${STOP_AFTER}')"
     return 0
 }
 
@@ -4324,6 +4421,7 @@ process_sample() {
         else log "[${SAMPLE}] Step 03 -- already done"; fi
         do_intermediate_cleanup "step 02+03" "$MERGED_R1" "$MERGED_R2"
     fi
+    if _stop_here "$SAMPLE" "03"; then return 0; fi
 
     # --------------------------------------------------------------------------
     # STEPS 04 + 05 -- FastQC (trimmed) [bg] + FastqToSam [fg]
@@ -4397,7 +4495,20 @@ process_sample() {
     # benign — fires on empty gzip flush blocks, not data loss.
     # --------------------------------------------------------------------------
     step "[${SAMPLE}] Step 06 -- fgbio UMI extraction (mode: ${UMI_MODE})"
-    if ckpt_done "$SAMPLE" "06_copy_umi"; then log "Step 06 already done, skipping"
+    if ckpt_done "$SAMPLE" "06_copy_umi"; then
+        log "Step 06 already done, skipping"
+        # v2.0.19: step 13D needs the UMI mode of step 06; it is kept in the checkpoint. Before, a run that resumed
+        # after step 06 (a restart, or a later stage of a staged run) always used "header" in step 13D.
+        local _stored_umi
+        _stored_umi="$(ckpt_value "$SAMPLE" "06_copy_umi")"
+        if [[ "$_stored_umi" == "header" || "$_stored_umi" == "inline" ]]; then
+            _SAMPLE_UMI_MODE="$_stored_umi"
+        elif [[ "$UMI_MODE" == "header" || "$UMI_MODE" == "inline" ]]; then
+            _SAMPLE_UMI_MODE="$UMI_MODE"
+        else
+            warn "[${SAMPLE}] UMI mode of step 06 not recorded (checkpoint older than v2.0.19, --umi-mode auto): step 13D uses 'header', as before v2.0.19"
+        fi
+        log "[${SAMPLE}] UMI mode for step 13D: ${_SAMPLE_UMI_MODE}"
     else
         # Resolve effective UMI mode.
         # detect_umi_mode_for_sample() sets the global _DETECTED_UMI_MODE.
@@ -4459,7 +4570,7 @@ process_sample() {
         else
             die "[${SAMPLE}] No RX tags found after UMI extraction (mode: ${_eff_umi_mode})."
         fi
-        ckpt_mark "$SAMPLE" "06_copy_umi"
+        ckpt_mark "$SAMPLE" "06_copy_umi" "$_eff_umi_mode"   # v2.0.19: the mode is read back on resume
         do_intermediate_cleanup "step 06" "$UBAM"
     fi
 
@@ -4477,6 +4588,7 @@ process_sample() {
         check_output "$ALIGN_R1" "R1 FASTQ for alignment"
         ckpt_mark "$SAMPLE" "07_ubam_to_fastq"
     fi
+    if _stop_here "$SAMPLE" "07"; then return 0; fi
 
     # --------------------------------------------------------------------------
     # STEP 07b -- FastQC on alignment FASTQs [background during step 08]
@@ -4519,6 +4631,7 @@ process_sample() {
         fi
         do_intermediate_cleanup "step 07b+08" "$ALIGN_R1" "$ALIGN_R2"
     fi
+    if _stop_here "$SAMPLE" "08"; then return 0; fi
 
     # --------------------------------------------------------------------------
     # STEP 08b -- samtools stats [always background during step 09]
@@ -5485,6 +5598,7 @@ main() {
     log "  Cleanup intermediate   : ${DO_INTERMEDIATE_CLEANUP}"
     log "  Force re-run           : ${FORCE}"
     log "  Run files              : $( if [[ "$RUN_FILES_ONLY" == true ]]; then echo "ONLY (--run-files-only: flowchart + MultiQC config, no samples)"; elif [[ "$NO_RUN_FILES" == true ]]; then echo "no (--no-run-files: flowchart and MultiQC are made for the whole run elsewhere)"; else echo "yes (flowchart, MultiQC config + report)"; fi )"
+    log "  Stop after             : $( if [[ -n "$STOP_AFTER" ]]; then echo "step ${STOP_AFTER} (--stop-after: one stage; a later run continues from the checkpoints)"; else echo "no (all steps)"; fi )"
     log "  Author                 : ${SCRIPT_AUTHOR}"
     log "  Command                : ${_PIPELINE_CMD}"
     log "  Module BWA             : ${MOD_BWA}"
@@ -5626,12 +5740,14 @@ main() {
     step "PIPELINE SUMMARY"
     log "Finished  : $(date '+%Y-%m-%dT%H:%M:%S')"
     log "Output    : ${OUTPUT_DIR}"
-    if [[ "$PIPELINE_MODE" == "consensus" ]]; then
+    if [[ -n "$STOP_AFTER" ]]; then
+        log "Final BAMs: not yet (--stop-after ${STOP_AFTER}); a run without --stop-after continues from the checkpoints"
+    elif [[ "$PIPELINE_MODE" == "consensus" ]]; then
         log "Final BAMs: ${OUTPUT_DIR}/*.consensus.bam"
     else
         log "Final BAMs: ${OUTPUT_DIR}/*.dedup.bam"
     fi
-    if [[ "$DO_VCR" == true ]]; then
+    if [[ "$DO_VCR" == true && -z "$STOP_AFTER" ]]; then
         log "VCR BAMs  : ${OUTPUT_DIR}/*.${PIPELINE_MODE}.vcr.bam$( [[ "$VCR_ONLY" == true ]] && printf '  (--vcr-only: full BAMs removed where verified)' )"
     fi
     if [[ "$NO_RUN_FILES" == true ]]; then
@@ -5647,7 +5763,11 @@ main() {
         error "FAILED samples (${#FAILED_SAMPLES[@]}): ${FAILED_SAMPLES[*]}"
         exit 1
     fi
-    log "All ${#SAMPLES[@]} sample(s) completed successfully."
+    if [[ -n "$STOP_AFTER" ]]; then
+        log "All ${#SAMPLES[@]} sample(s) completed up to and including step ${STOP_AFTER} (--stop-after)."
+    else
+        log "All ${#SAMPLES[@]} sample(s) completed successfully."
+    fi
 }
 
 main "$@"

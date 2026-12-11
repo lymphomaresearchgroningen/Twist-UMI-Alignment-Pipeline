@@ -1,8 +1,10 @@
-# Running the pipeline as a SLURM job array (one task per sample)
+# Running the pipeline as SLURM job arrays (one task per sample, one array per stage)
 
-The scripts in `slurm/` run `twist_umi_preprocess.sh` **unchanged**: one array task per sample, each with its
-own output directory, plus a profile of CPU, memory and I/O per pipeline step. Use them to measure what a sample
-really needs, and then request that, instead of one 60-CPU / 230 GB job per batch of 24 samples.
+The scripts in `slurm/` run `twist_umi_preprocess.sh` as one array task per sample, each with its own output
+directory, plus a profile of CPU, memory and I/O per pipeline step. Since v2.0.19 a sample runs in four stages,
+each a job array with its own resources: many cores only where a tool uses them (cutadapt, the aligner), few
+cores and more memory for the Java steps. The memory and time per stage can be learned from the profile of an
+earlier run. This replaces one 60-CPU / 230 GB job per batch of 24 samples.
 
 ## Why one batch job is expensive
 
@@ -32,36 +34,83 @@ measured on Nibbler.
 ## Quick start on Nibbler
 
 ```bash
-# 0. baseline: how efficient were the batch jobs of an earlier run? (job IDs from sacct / your SLURM logs)
-bash slurm/sacct_report.sh 1234567 1234568
+# 0. optional: memory and time per stage from the profile of a run made before v2.0.19
+bash slurm/stage_estimates.sh /groups/<group>/tmp02/projects/<old run> > stage_estimates_old.tsv
 
-# 1. pilot: 4 samples spread over the FASTQ size range, with generous resources and profiling
+# 1. pilot: 2-4 samples spread over the FASTQ size range, in stages (the default), with profiling
 bash slurm/submit_twist_array.sh \
-  --run-dir /groups/<group>/tmp02/projects/<run> --sample-sheet samples.txt --pilot 4 \
-  --cpus 8 --mem 64G --time 24:00:00 --java-mem 8g -- \
+  --run-dir /groups/<group>/tmp02/projects/<run> --sample-sheet samples.txt --pilot 4 --java-mem 8g \
+  [--estimates stage_estimates_old.tsv] -- \
   --input-dir /groups/<group>/.../fastq --reference /groups/<group>/.../hg38.fa \
   --target-bed /groups/<group>/.../panel.bed --mode dedup --vcr --bg-qc --cleanup-intermediate
 
 # 2. when the pilot has finished, read the measurements
 less /groups/<group>/tmp02/projects/<run>/resources/profile_summary.txt
-less /groups/<group>/tmp02/projects/<run>/resources/sacct_<arrayjob>.txt
+cat  /groups/<group>/tmp02/projects/<run>/resources/stage_estimates.tsv
 
 # 3. full run, same run dir and same pipeline arguments; --skip-done leaves out the pilot samples
 bash slurm/submit_twist_array.sh \
-  --run-dir /groups/<group>/tmp02/projects/<run> --sample-sheet samples.txt --skip-done \
-  --cpus 8 --mem <advice>G --time <advice> --java-mem 8g --max-running 32 -- <same pipeline arguments>
+  --run-dir /groups/<group>/tmp02/projects/<run> --sample-sheet samples.txt --skip-done --java-mem 8g \
+  --estimates /groups/<group>/tmp02/projects/<run>/resources/stage_estimates.tsv --max-running 32 \
+  -- <same pipeline arguments>
 ```
 
 - Everything after `--` goes to the pipeline unchanged. The wrapper sets `--output-dir`, `--sample-sheet`,
-  `--parallel-samples 1`, `--threads` (= `--cpus`) and `--java-mem` itself and refuses them after `--`.
-- `--dry-run` writes the submission directory and prints the two `sbatch` commands without submitting.
-- `--max-running N` limits how many tasks run at the same time (array throttle `%N`). With 8 CPUs per task,
-  `--max-running 32` uses at most 256 cores.
+  `--parallel-samples 1`, `--threads` (= the CPUs of the stage), `--java-mem` and `--stop-after` itself and
+  refuses them after `--`.
+- `--dry-run` writes the submission directory and prints the `sbatch` commands without submitting.
+- `--max-running N` limits how many tasks of ONE array run at the same time (array throttle `%N`). The four
+  stage arrays run side by side for different samples, so up to 4 x N tasks can run at once.
+- `--single-job` runs every sample as one job with `--cpus` / `--mem` / `--time`, as before v2.0.19. A pipeline
+  older than v2.0.19 (`--pipeline`) has no `--stop-after`; the wrapper then switches to `--single-job` itself.
 - The run directory must lie under `/groups/<group>/tmp*/`: Nibbler's sbatch rejects jobs whose working
   directory or log files lie elsewhere. The script warns when it does not.
 - `--java-mem` sets the heap of every JVM. It should change memory use and spilling to disk, not the records.
   That was not tested here: compare `samtools flagstat` of one pilot sample with an earlier run if you want to
   be sure.
+
+## Stages
+
+| stage | steps | pipeline | CPUs | memory (default) |
+| --- | --- | --- | --- | --- |
+| trim | 01-03 | `--stop-after 03` | 32 | 8G |
+| prep | 04-07 | `--stop-after 07` | 4 | java-mem + 6G |
+| align | 08 | `--stop-after 08` | 32 | 32G |
+| post | 09-24 | all remaining steps | 4 | 2 x java-mem + 8G |
+
+- The cut points are the places where no background job of the pipeline is running: after the 02+03 block,
+  after step 07 (before its background FastQC) and after step 08 (before its background `samtools stats`).
+  Every stage is a normal pipeline run in the same output directory: it skips the steps that have a checkpoint
+  and stops after its last step. A run without `--stop-after` continues from the checkpoints, so the stages
+  together do exactly what one run does.
+- Each stage array waits per task for the previous one (`--dependency=aftercorr`): sample *i* starts its next
+  stage as soon as its own previous stage ended OK, independent of the other samples. When a stage of a sample
+  fails, its later stages do not run (`--kill-on-invalid-dep=yes`). This per-task behaviour is how SLURM
+  documents `aftercorr`; it was not tried out with a failing task for this pipeline.
+- Each stage waits in the queue again and starts the pipeline again (module loads and start-up self-tests).
+- Consensus mode (`--mode consensus`) aligns a second time in steps 14-18, which fall in the post stage with
+  4 CPUs. Give that stage more with `--stage post,16`.
+
+### Resources per stage
+
+The defaults are assumptions, not measurements: 24:00:00 per stage, memory as in the table. With
+`--estimates FILE` (a `stage_estimates.tsv`) the submit script computes memory and time per stage instead:
+
+- memory = highest peak of that stage x 1.25 + 1 GB, at least a floor per stage (trim 2G, prep java-mem + 2G,
+  align 8G + 1G per 2 CPUs (at most 18G), post java-mem + 4G);
+- time = hours per GB FASTQ x the FASTQ size (R1+R2) of the largest sample of this submission x 1.5 + 0.5 h,
+  rounded up to 15 minutes, at least 1 hour. For trim and align the time is scaled up when the estimate was made
+  with more CPUs than requested now (it is not scaled down when more CPUs are requested).
+
+`--stage NAME,CPUS[,MEM[,TIME]]` overrides one stage, e.g. `--stage align,16` or
+`--stage post,,40G,12:00:00` (empty fields keep the estimate or default). The submit script prints each value
+with its source: default, estimate or `--stage`.
+
+`stage_estimates.tsv` (tab-separated, `#` lines are comments) has one line per stage: `stage`, `hours_per_gb`,
+`cpus`, `peak_mem_gb`, `samples`. The finalize job writes it from the profiles of the run
+(`<run>/resources/stage_estimates.tsv`); `slurm/stage_estimates.sh RUN_DIR` makes it by hand, also for a run
+made before v2.0.19 (one job per sample: the steps of its profile are grouped into the stages). The values are
+the highest over the profiled samples, per GB of FASTQ. A run needs profiling (the default) for it.
 
 ## What is created
 
@@ -71,15 +120,19 @@ bash slurm/submit_twist_array.sh \
                                (since v2.0.18 no flowchart or MultiQC report per sample: --no-run-files)
   run_info/                    made once by the finalize job (pipeline --run-files-only): pipeline_flowchart.*,
                                qc/multiqc_config.yaml, logs/, run_files.out
-  samples/<SAMPLE>/wrapper_status.tsv      one line per task: OK / FAILED / TERMINATED, exit code, run signature
-  samples/<SAMPLE>/resources/profile_<arrayjob>_<task>.tsv (+ .summary.txt)
+  samples/<SAMPLE>/wrapper_status.tsv      one line per task: OK / FAILED / TERMINATED, exit code, run signature,
+                                           stage
+  samples/<SAMPLE>/resources/profile_<arrayjob>_<task>.tsv (+ .summary.txt); staged: one per stage
   final_bams/                  symlinks to every OK sample's final BAM, VCR BAM and indexes
   multiqc/multiqc_report.html  ONE report over all samples (made by the finalize job)
-  resources/                   profile_summary.txt, profile_tables/*.tsv, sacct_<arrayjob>.txt/.tsv
-  run_status.tsv               last result per sample
-  slurm_logs/                  <job>_<arrayjob>_<task>.out/.err and the finalize log
-  submissions/<stamp>/         config.bash, samples.list, the sbatch commands, and frozen copies of the pipeline
-                               and helper scripts (editing the repo does not affect queued tasks)
+  resources/                   profile_summary.txt, profile_tables/*.tsv, sacct_<first arrayjob>.txt/.tsv
+                               (all stage arrays), stage_estimates.tsv (for --estimates next time)
+  run_status.tsv               last result per sample and its stage: OK only when all steps are done; STOPPED
+                               when the last task ended OK in an earlier stage (its later stages did not run)
+  slurm_logs/                  <job>_<stage>_<arrayjob>_<task>.out/.err and the finalize log
+  submissions/<stamp>/         config.bash, samples.list, fastq_sizes.tsv, the sbatch commands,
+                               array_job_ids.tsv, and frozen copies of the pipeline and helper scripts
+                               (editing the repo does not affect queued tasks)
 ```
 
 The final BAM of a sample is `<run>/samples/<SAMPLE>/<SAMPLE>.dedup.bam`; `final_bams/` collects them in one
@@ -87,8 +140,10 @@ place for downstream tools.
 
 ## Resume and retry
 
-Run the same command again with `--skip-done`. Samples whose last task finished OK with the **same pipeline
-script and the same pipeline arguments** are left out (resources may differ). Every other sample is
+Run the same command again with `--skip-done`. Samples whose last task finished OK with all steps done (stage
+post, or one job) and with the **same pipeline script and the same pipeline arguments** are left out (resources
+may differ). A sample that stopped in an earlier stage is resubmitted and starts with the stage it had not
+finished (the earlier stages find all their checkpoints and end after the start-up checks). Every other sample is
 resubmitted, and its checkpoints skip the steps it already finished. If you change a pipeline argument (for
 example add `--vcr`), nothing is skipped and every sample brings itself up to date, as with a re-run of the
 batch script.
@@ -108,8 +163,9 @@ the cgroup's anonymous memory and CPU time when the cgroup files are readable.
 - per step and per tool: wall time, CPU, average and peak cores, memory peak, I/O, median and max over samples;
 - advice: `--mem` = highest peak + 20 % + 1 GB, `--time` = longest wall time x 1.5.
 
-What it cannot tell you is how much longer a step takes with fewer threads. To decide between, say, 4, 8 and
-16 CPUs per sample, run the same pilot sample with each (separate run dirs) and compare the step 08 times.
+What it cannot tell you is how much longer a step takes with fewer threads. To decide between, say, 16 and 32
+CPUs for the align stage, run the same pilot sample with each (separate run dirs, `--stage align,16`) and
+compare the step 08 times. In a staged run each stage has its own profile, labelled `<SAMPLE>@<stage>`.
 
 Limits: everything is sampled, so a process shorter than the interval is missing from the per-tool table (its
 CPU time is still in the cgroup total) and a memory peak between two samples can be missed. Page cache is not
@@ -119,15 +175,15 @@ counted as memory use (the kernel can drop it). Hence the margin.
 
 None of these change records; each one would need the usual header block and tests. v2.0.17 fixed `run_tool()`
 and added the output-directory lock; v2.0.18 makes the run files (flowchart, MultiQC config and report) once per
-run instead of once per sample (`--no-run-files` / `--run-files-only`).
+run instead of once per sample (`--no-run-files` / `--run-files-only`); v2.0.19 adds `--stop-after` for the
+stages above.
 
 1. **One shared output directory for parallel processes**: write the awk programs, the self-test files and the
    interval lists under per-process names. Array tasks could then share one output
    directory like the batch jobs do now. The v2.0.17 lock (one run per output directory) would then have to
    become a lock per sample.
-2. **Stages with their own resources**: `--stop-after 09` / `--resume-after 09`, so steps 01-09 (cutadapt and the
-   aligner: many cores) and 10-24 (Java and QC: few cores, more memory) become two arrays linked with
-   `--dependency=aftercorr`. Worth it only if the profile shows that step 08 is a large share of the wall time.
+2. **BQSR in parallel per chromosome** (step 10, `--bqsr`): BaseRecalibrator and ApplyBQSR are single-threaded;
+   split by interval and merge.
 3. **JVM per tool**: a small heap for the metrics tools (2-4g) and the full `--java-mem` only for
    MergeBamAlignment, MarkDuplicates and GroupReadsByUmi; a limit on GC threads (`-XX:ParallelGCThreads`).
 4. **Node-local temporary files**: sort spills and `TMP_DIR` on `$TMPDIR` of the node; checkpointed files stay

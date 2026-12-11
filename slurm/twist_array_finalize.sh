@@ -2,26 +2,29 @@
 # ==============================================================================
 # twist_array_finalize.sh -- after all array tasks: status table, BAM links, one MultiQC, resource reports
 #
-#   Submitted by submit_twist_array.sh with --dependency=afterany:<array job>:
-#     twist_array_finalize.sh SUBMISSION_DIR/config.bash ARRAY_JOB_ID
+#   Submitted by submit_twist_array.sh with --dependency=afterany:<array job(s)>:
+#     twist_array_finalize.sh SUBMISSION_DIR/config.bash ARRAY_JOB_ID[,ARRAY_JOB_ID...]   (staged: one per stage)
 #   Can also be run by hand on the login node (MultiQC needs the module system).
 #
 # Covers ALL samples under RUN_DIR/samples/ (a run dir can be filled by several submissions, e.g. a pilot
 # first and the rest later), not only those of this submission.
-#   RUN_DIR/run_status.tsv            last task result per sample + the final BAM(s)
+#   RUN_DIR/run_status.tsv            last task result per sample (and its stage) + the final BAM(s); a sample
+#                                     is OK when all its steps are done (stage all or post)
 #   RUN_DIR/final_bams/               symlinks to every sample's final BAM / VCR BAM and their indexes
 #   RUN_DIR/run_info/                 the run files, made once (v2.0.18 pipelines, --run-files-only):
 #                                     pipeline_flowchart.md/.html, qc/multiqc_config.yaml, logs/
 #   RUN_DIR/multiqc/multiqc_report.html   one report over all samples (older pipelines also leave a report per sample)
-#   RUN_DIR/resources/                profile_summary.txt (+ TSV tables) and sacct_<array>.txt
+#   RUN_DIR/resources/                profile_summary.txt (+ TSV tables), sacct_<first array>.txt and
+#                                     stage_estimates.tsv (memory and time per stage, for --estimates next time)
 # Exit 1 when a sample of THIS submission did not finish OK.
 # ==============================================================================
 set -uo pipefail
 
-CONFIG="${1:?usage: twist_array_finalize.sh SUBMISSION_DIR/config.bash [ARRAY_JOB_ID]}"
+CONFIG="${1:?usage: twist_array_finalize.sh SUBMISSION_DIR/config.bash [ARRAY_JOB_ID[,ARRAY_JOB_ID...]]}"
 # shellcheck source=/dev/null
 source "$CONFIG" || { echo "cannot read ${CONFIG}" >&2; exit 2; }
-ARRAY_ID="${2:-${ARRAY_JOB_ID:-}}"
+ARRAY_IDS="${2:-${ARRAY_JOB_ID:-}}"
+ARRAY_ID="${ARRAY_IDS%%,*}"
 : "${RUN_DIR:?}" "${PIPELINE:?}" "${SAMPLES_FILE:?}" "${BIN_DIR:?}"
 
 log() { printf '[finalize %(%H:%M:%S)T] %s\n' -1 "$*"; }
@@ -31,23 +34,29 @@ mkdir -p "${RUN_DIR}/resources" "${RUN_DIR}/final_bams" "${RUN_DIR}/multiqc"
 mapfile -t THIS_SUB < "$SAMPLES_FILE"
 declare -A IN_SUB=(); for s in "${THIS_SUB[@]}"; do IN_SUB[$s]=1; done
 STATUS_TSV="${RUN_DIR}/run_status.tsv"
-printf 'sample\tstatus\texit_code\telapsed_h\thost\tjob\tsame_signature\tin_this_submission\tfinal_bam\tvcr_bam\n' > "$STATUS_TSV"
+printf 'sample\tstatus\tstage\texit_code\telapsed_h\thost\tjob\tsame_signature\tin_this_submission\tfinal_bam\tvcr_bam\n' > "$STATUS_TSV"
 n_ok=0 n_bad=0 bad_this=()
 find "${RUN_DIR}/final_bams" -maxdepth 1 -type l -delete 2>/dev/null || true
 shopt -s nullglob
 for d in "${RUN_DIR}"/samples/*/; do
     s="$(basename "$d")"
-    st="MISSING" rc="" el="" host="" job="" sig=""
+    st="MISSING" rc="" el="" host="" job="" sig="" stage=""
     if [[ -s "${d}wrapper_status.tsv" ]]; then
-        # '|' as separator: with IFS=tab, read would merge empty fields
-        IFS='|' read -r _end _s st rc el host job _c _m _j sig < <(tail -n 1 "${d}wrapper_status.tsv" | awk -F'\t' -v OFS='|' '{ $1 = $1; print }')
+        # '|' as separator: with IFS=tab, read would merge empty fields. Column 12 (stage) since v2.0.19.
+        IFS='|' read -r _end _s st rc el host job _c _m _j sig stage < <(tail -n 1 "${d}wrapper_status.tsv" | awk -F'\t' -v OFS='|' '{ $1 = $1; $12 = $12; print }')
+        # staged: elapsed = the last task of each stage, counted back from the last line (queue waits not included)
+        el="$(awk -F'\t' 'NR > 1 { n++; e[n] = $5; g[n] = ($12 == "" ? "all" : $12) }
+            END { for (i = n; i >= 1; i--) { if (g[i] in seen) break; seen[g[i]] = 1; t += e[i]; if (g[i] == "all" || g[i] == "trim") break }; print t + 0 }' "${d}wrapper_status.tsv")"
     fi
+    [[ -n "$stage" ]] || stage="all"
+    # OK means all steps done: the last task was OK and ran the last stage (or all steps in one job)
+    if [[ "$st" == OK && "$stage" != all && "$stage" != post ]]; then st="STOPPED"; fi
     fb="" vb=""
     for f in "${d}${s}.dedup.bam" "${d}${s}.consensus.bam"; do [[ -s "$f" ]] && fb="$f"; done
     for f in "${d}${s}.dedup.vcr.bam" "${d}${s}.consensus.vcr.bam"; do [[ -s "$f" ]] && vb="$f"; done
     same="no"; [[ "$sig" == "${RUN_SIGNATURE:-}" ]] && same="yes"
     in_sub="no"; [[ -n "${IN_SUB[$s]:-}" ]] && in_sub="yes"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$st" "$rc" \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$st" "$( [[ "$st" == MISSING ]] || echo "$stage" )" "$rc" \
         "$( [[ "$el" =~ ^[0-9]+$ ]] && awk -v e="$el" 'BEGIN{printf "%.2f", e/3600}' )" "$host" "$job" "$same" "$in_sub" "$fb" "$vb" >> "$STATUS_TSV"
     if [[ "$st" == OK ]]; then
         n_ok=$(( n_ok + 1 ))
@@ -60,7 +69,7 @@ for d in "${RUN_DIR}"/samples/*/; do
     fi
 done
 for s in "${THIS_SUB[@]}"; do
-    [[ -d "${RUN_DIR}/samples/${s}" ]] || { bad_this+=("$s"); printf '%s\tNOT_STARTED\t\t\t\t\t\tyes\t\t\n' "$s" >> "$STATUS_TSV"; }
+    [[ -d "${RUN_DIR}/samples/${s}" ]] || { bad_this+=("$s"); printf '%s\tNOT_STARTED\t\t\t\t\t\t\tyes\t\t\n' "$s" >> "$STATUS_TSV"; }
 done
 log "samples OK: ${n_ok}, not OK: ${n_bad}; table: ${STATUS_TSV}"
 (( ${#bad_this[@]} > 0 )) && log "not OK in this submission: ${bad_this[*]}"
@@ -135,21 +144,39 @@ else
 fi
 
 # ------------------------------------------------------------------------------ resources
+# The newest profile per sample and label (staged: one per stage, labelled SAMPLE@STAGE). The names are listed
+# without a glob: with nullglob, an unmatched glob would leave 'ls' without arguments (it then lists the cwd).
 profiles=()
 for d in "${RUN_DIR}"/samples/*/; do
-    p="$(ls -t "${d}resources/"profile_*.tsv 2>/dev/null | head -n 1 || true)"
-    [[ -n "$p" ]] && profiles+=("$p")
+    unset _plab; declare -A _plab=()
+    while IFS= read -r name; do
+        [[ "$name" == profile_*.tsv ]] || continue
+        p="${d}resources/${name}"
+        lab="$(sed -n 's/^# sample=//p' "$p" | head -n 1)"
+        [[ -n "$lab" && -z "${_plab[$lab]:-}" ]] || continue
+        _plab[$lab]=1; profiles+=("$p")
+    done < <(ls -t "${d}resources" 2>/dev/null || true)
 done
 if (( ${#profiles[@]} > 0 )); then
-    bash "${BIN_DIR}/profile_summary.sh" --out-dir "${RUN_DIR}/resources/profile_tables" "${profiles[@]}" \
-        > "${RUN_DIR}/resources/profile_summary.txt" 2>&1 \
-        && log "resource profile of ${#profiles[@]} sample(s): ${RUN_DIR}/resources/profile_summary.txt" \
-        || log "profile summary failed (non-fatal): ${RUN_DIR}/resources/profile_summary.txt"
+    if bash "${BIN_DIR}/profile_summary.sh" --out-dir "${RUN_DIR}/resources/profile_tables" "${profiles[@]}" \
+            > "${RUN_DIR}/resources/profile_summary.txt" 2>&1; then
+        log "resource profile of ${#profiles[@]} task(s): ${RUN_DIR}/resources/profile_summary.txt"
+        # memory and time per stage per GB FASTQ, for --estimates of the next submission
+        if bash "${BIN_DIR}/stage_estimates.sh" "$RUN_DIR" > "${RUN_DIR}/resources/stage_estimates.tsv" \
+                2> "${RUN_DIR}/resources/stage_estimates.log"; then
+            log "stage estimates: ${RUN_DIR}/resources/stage_estimates.tsv (submit_twist_array.sh --estimates)"
+        else
+            log "stage estimates failed (non-fatal): ${RUN_DIR}/resources/stage_estimates.log"
+        fi
+    else
+        log "profile summary failed (non-fatal): ${RUN_DIR}/resources/profile_summary.txt"
+    fi
 fi
 if [[ -n "$ARRAY_ID" ]] && command -v sacct >/dev/null 2>&1; then
-    bash "${BIN_DIR}/sacct_report.sh" --tsv "${RUN_DIR}/resources/sacct_${ARRAY_ID}.tsv" "$ARRAY_ID" \
+    IFS=',' read -ra _ids <<< "$ARRAY_IDS"
+    bash "${BIN_DIR}/sacct_report.sh" --tsv "${RUN_DIR}/resources/sacct_${ARRAY_ID}.tsv" "${_ids[@]}" \
         > "${RUN_DIR}/resources/sacct_${ARRAY_ID}.txt" 2>&1 \
-        && log "sacct efficiency: ${RUN_DIR}/resources/sacct_${ARRAY_ID}.txt" \
+        && log "sacct efficiency (${#_ids[@]} array job(s)): ${RUN_DIR}/resources/sacct_${ARRAY_ID}.txt" \
         || log "sacct report failed (non-fatal)"
 fi
 

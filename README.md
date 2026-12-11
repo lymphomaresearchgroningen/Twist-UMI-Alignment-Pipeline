@@ -120,6 +120,7 @@ sampleC
 | `--break-lock` | (v2.0.17) Remove the output-directory lock `{output-dir}/.pipeline.lock` without checking whether its run is still alive; only for a lock left by a run that is known to be gone |
 | `--no-run-files` | (v2.0.18) Do not make the files that describe the whole run (flowchart, MultiQC config and report); for runs that are one part of a larger run, such as the tasks of the job array |
 | `--run-files-only` | (v2.0.18) Make only the flowchart and the MultiQC config in `--output-dir`, then stop; used once per run by the job array's finalize job |
+| `--stop-after STEP` | (v2.0.19) Stop every sample after step 03, 07 or 08 (one stage of a staged run); a later run without it continues from the checkpoints |
 | `--base-modules STR` | Space-separated extra modules to load first |
 
 ### Module overrides
@@ -171,22 +172,25 @@ sbatch --partition=cpu_r6515 --cpus-per-task=60 --mem=450G --time=24:00:00 \
   --cleanup-intermediate
 ```
 
-### SLURM job array: one task per sample (recommended for many samples)
+### SLURM job arrays: one task per sample, one array per stage (recommended for many samples)
 
-`slurm/submit_twist_array.sh` runs the unchanged pipeline as a job array (one sample per task, each in its own
-output directory), profiles CPU, memory and I/O per pipeline step, and adds a finalize job that makes the flowchart
-and one MultiQC report for the whole run. Start with a small pilot to measure what a sample needs:
+`slurm/submit_twist_array.sh` runs the pipeline as job arrays: one sample per task, each in its own output
+directory, and since v2.0.19 four stages with their own resources (trim: steps 01-03, 32 CPUs; prep: 04-07,
+4 CPUs; align: 08, 32 CPUs; post: 09-24, 4 CPUs and more memory), each sample moving on to its next stage as soon
+as its previous one is done. It profiles CPU, memory and I/O per pipeline step, and a finalize job makes the
+flowchart, one MultiQC report for the whole run and `resources/stage_estimates.tsv`: memory and time per stage
+for the next run (`--estimates`). Start with a small pilot:
 
 ```bash
 bash slurm/submit_twist_array.sh \
-  --run-dir /groups/<group>/tmp02/projects/<run> --sample-sheet samples.txt --pilot 4 \
-  --cpus 8 --mem 64G --time 24:00:00 --java-mem 8g -- \
+  --run-dir /groups/<group>/tmp02/projects/<run> --sample-sheet samples.txt --pilot 4 --java-mem 8g -- \
   --input-dir /path/to/fastqs --reference /path/to/hg38.fasta --target-bed /path/to/panel.target.bed \
   --mode dedup --vcr --bg-qc --cleanup-intermediate
 ```
 
-See [docs/SLURM_ARRAY.md](docs/SLURM_ARRAY.md) for the full run, resume (`--skip-done`), the resource profile and
-`slurm/sacct_report.sh` (CPU and memory efficiency of any finished job).
+See [docs/SLURM_ARRAY.md](docs/SLURM_ARRAY.md) for the stages and their resources (`--estimates`, `--stage`,
+`--single-job`), the full run, resume (`--skip-done`), the resource profile and `slurm/sacct_report.sh` (CPU and
+memory efficiency of any finished job).
 
 ### Deduplication mode with BQSR and error-rate analysis
 

@@ -1,15 +1,31 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# submit_twist_array.sh -- run twist_umi_preprocess.sh as a SLURM job array: one task per sample
+# submit_twist_array.sh -- run twist_umi_preprocess.sh as SLURM job arrays: one task per sample
 #
 #   bash slurm/submit_twist_array.sh --run-dir DIR --sample-sheet FILE [options] -- PIPELINE ARGUMENTS
 #
-# Run it on the login node. It submits
-#   1. an array job: task i = sample i, each with its own --output-dir DIR/samples/<SAMPLE>,
-#      --parallel-samples 1, --threads = --cpus, and (by default) a resource profile of the run;
-#   2. a small finalize job (afterany): run status table, final_bams/ symlinks, the run files (flowchart and
-#      MultiQC config, made once in DIR/run_info/ with --run-files-only), ONE MultiQC report over all samples
-#      in DIR, the cross-sample resource summary and a sacct efficiency report.
+# Run it on the login node. Every sample gets its own --output-dir DIR/samples/<SAMPLE> and --parallel-samples 1.
+#
+# Staged (the default with a pipeline of v2.0.19 or later): one job array per stage, task i = sample i.
+#   stage  steps   pipeline              resources
+#   trim   01-03   --stop-after 03       many cores (cutadapt)
+#   prep   04-07   --stop-after 07       few cores (picard / fgbio, one thread each)
+#   align  08      --stop-after 08       many cores (the aligner)
+#   post   09-24   (all remaining steps) few cores, more memory (several JVMs at the same time)
+# Each stage array waits per task for the previous one (--dependency=aftercorr): sample i starts its next stage as
+# soon as its own previous stage ended OK. A sample whose stage fails does not run its later stages.
+# Every stage continues from the checkpoints of the previous one, in the same output directory.
+#   Memory and time per stage come from --estimates (a stage_estimates.tsv written by the finalize job of an
+#   earlier run, or by stage_estimates.sh from the profile of an earlier run) and the FASTQ size of the largest
+#   sample of this submission. Without it, the defaults below are used: they are assumptions, not measurements.
+#   --stage overrides one stage.
+# --single-job: one job per sample with --cpus / --mem / --time, as before v2.0.19 (also used automatically
+#   with an older pipeline).
+#
+# Then a small finalize job (afterany): run status table, final_bams/ symlinks, the run files (flowchart and
+# MultiQC config, made once in DIR/run_info/ with --run-files-only), ONE MultiQC report over all samples in DIR,
+# the cross-sample resource summary, a sacct efficiency report and DIR/resources/stage_estimates.tsv (from the
+# profile) for the next run.
 # With a pipeline of v2.0.18 or later every task gets --no-run-files, so no sample makes its own flowchart or
 # MultiQC report. An older pipeline (--pipeline) has no such options: then every sample makes them, as before.
 # The pipeline script itself is not changed; a copy is frozen per submission (DIR/submissions/<stamp>/bin)
@@ -19,32 +35,38 @@
 #   --run-dir DIR            run directory; on Nibbler it must lie under /groups/<group>/tmp*/  [required]
 #   --sample-sheet FILE      one sample ID per line, as for the pipeline                           [required]
 #   --pipeline FILE          pipeline script                              [<repo>/twist_umi_preprocess.sh]
-#   --cpus N                 CPUs per sample task                                                   [8]
-#   --mem SIZE               memory per sample task (sbatch --mem)                                  [48G]
-#   --time TIME              time limit per sample task (sbatch --time)                             [24:00:00]
+#   --estimates FILE         stage_estimates.tsv of an earlier run: memory and time per stage
+#   --stage NAME,CPUS[,MEM[,TIME]]   resources of one stage (trim, prep, align, post); empty fields keep the
+#                            estimate or default, e.g. --stage align,16  or  --stage post,,40G,12:00:00
+#                            defaults: trim 32 CPUs 8G | prep 4 CPUs java-mem+6G | align 32 CPUs 32G |
+#                            post 4 CPUs 2 x java-mem+8G; 24:00:00 each (assumptions, not measurements)
+#   --single-job             one job per sample (no stages); then:
+#     --cpus N               CPUs per sample task                                                   [8]
+#     --mem SIZE             memory per sample task (sbatch --mem)                                  [48G]
+#     --time TIME            time limit per sample task (sbatch --time)                             [24:00:00]
 #   --java-mem SIZE          JVM heap per Java tool (pipeline --java-mem)                           [8g]
 #   --partition NAME         SLURM partition                                                        [cpu_r6515]
-#   --max-running N          at most N tasks at the same time (array throttle %N; 0 = no limit)      [32]
-#   --job-name NAME          SLURM job name                                       [twist_<run-dir name>]
-#   --no-profile             do not run profile_monitor.sh next to the pipeline
+#   --max-running N          at most N tasks of one array at the same time (throttle %N; 0 = none)   [32]
+#   --job-name NAME          SLURM job name (staged: + _<stage>)                  [twist_<run-dir name>]
+#   --no-profile             do not run profile_monitor.sh next to the pipeline (no stage_estimates.tsv then)
 #   --profile-interval SEC   seconds between profile samples                                        [15]
 #   --pilot N                submit only N samples spread over the FASTQ size range (smallest ... largest)
-#   --skip-done              leave out samples whose last task finished OK with the SAME pipeline script
+#   --skip-done              leave out samples that finished OK (all steps) with the SAME pipeline script
 #                            and the SAME pipeline arguments (resources may differ)
 #   --no-finalize            do not submit the finalize job
 #   --finalize-mem SIZE      memory of the finalize job (MultiQC over all samples)                  [16G]
 #   --finalize-time TIME     time limit of the finalize job                                         [04:00:00]
-#   --sbatch-arg ARG         extra sbatch argument for both jobs, repeatable (e.g. --sbatch-arg=--qos=regular)
+#   --sbatch-arg ARG         extra sbatch argument for all jobs, repeatable (e.g. --sbatch-arg=--qos=regular)
 #   --java-tool-options STR  experimental: export JAVA_TOOL_OPTIONS=STR in every task
 #                            (e.g. "-XX:ParallelGCThreads=2"); every JVM then logs "Picked up ..."
 #   --dry-run                write the submission directory and print the sbatch commands; submit nothing
 #
 # Owned by this script, so NOT allowed after '--':
-#   --output-dir --sample-sheet --parallel-samples --threads --java-mem --no-run-files --run-files-only
+#   --output-dir --sample-sheet --parallel-samples --threads --java-mem --no-run-files --run-files-only --stop-after
 #
 # Example
 #   bash slurm/submit_twist_array.sh --run-dir /groups/umcg-xxx/tmp02/projects/run42 \
-#        --sample-sheet samples.txt --cpus 8 --mem 48G --time 12:00:00 --java-mem 8g -- \
+#        --sample-sheet samples.txt --java-mem 8g --estimates /groups/umcg-xxx/tmp02/projects/run41/resources/stage_estimates.tsv -- \
 #        --input-dir /groups/.../fastq --reference /groups/.../hg38.fa --target-bed /groups/.../panel.bed \
 #        --mode dedup --vcr --bg-qc --cleanup-intermediate
 # ==============================================================================
@@ -56,9 +78,18 @@ REPO="$(dirname "$HERE")"
 RUN_DIR="" SAMPLE_SHEET="" PIPELINE="${REPO}/twist_umi_preprocess.sh"
 CPUS=8 MEM="48G" TIME="24:00:00" JAVA_MEM="8g" PARTITION="cpu_r6515" MAX_RUNNING=32 JOB_NAME=""
 PROFILE=true PROFILE_INTERVAL=15 PILOT=0 SKIP_DONE=false FINALIZE=true FIN_MEM="16G" FIN_TIME="04:00:00"
-JAVA_TOOL_OPTS="" DRY_RUN=false
+JAVA_TOOL_OPTS="" DRY_RUN=false SINGLE_JOB=false ESTIMATES="" SINGLE_OPTS_GIVEN=""
 SBATCH_EXTRA=()
+STAGE_OVERRIDES=()
 PIPELINE_ARGS=()
+
+# stage table: name, last step (--stop-after; empty = to the end), CPUs, whether the stage's main tool scales with
+# CPUs (its time is then scaled when an estimate was measured with more CPUs than requested now)
+STAGES=(trim prep align post)
+declare -A ST_STOP=([trim]=03 [prep]=07 [align]=08 [post]="")
+declare -A ST_CPUS=([trim]=32 [prep]=4 [align]=32 [post]=4)
+declare -A ST_THREADED=([trim]=1 [prep]=0 [align]=1 [post]=0)
+declare -A ST_MEM=() ST_TIME=() ST_SRC=()
 
 die()  { printf '[submit] ERROR: %s\n' "$*" >&2; exit 1; }
 warn() { printf '[submit] WARNING: %s\n' "$*" >&2; }
@@ -72,9 +103,12 @@ while [[ $# -gt 0 ]]; do
         --run-dir)            need_val "$@"; RUN_DIR="$2";           shift 2 ;;
         --sample-sheet)       need_val "$@"; SAMPLE_SHEET="$2";      shift 2 ;;
         --pipeline)           need_val "$@"; PIPELINE="$2";          shift 2 ;;
-        --cpus)               need_val "$@"; CPUS="$2";              shift 2 ;;
-        --mem)                need_val "$@"; MEM="$2";               shift 2 ;;
-        --time)               need_val "$@"; TIME="$2";              shift 2 ;;
+        --estimates)          need_val "$@"; ESTIMATES="$2";         shift 2 ;;
+        --stage)              need_val "$@"; STAGE_OVERRIDES+=("$2"); shift 2 ;;
+        --single-job)         SINGLE_JOB=true;                       shift   ;;
+        --cpus)               need_val "$@"; CPUS="$2"; SINGLE_OPTS_GIVEN+=" --cpus"; shift 2 ;;
+        --mem)                need_val "$@"; MEM="$2";  SINGLE_OPTS_GIVEN+=" --mem";  shift 2 ;;
+        --time)               need_val "$@"; TIME="$2"; SINGLE_OPTS_GIVEN+=" --time"; shift 2 ;;
         --java-mem)           need_val "$@"; JAVA_MEM="$2";          shift 2 ;;
         --partition)          need_val "$@"; PARTITION="$2";         shift 2 ;;
         --max-running)        need_val "$@"; MAX_RUNNING="$2";       shift 2 ;;
@@ -108,14 +142,17 @@ bash -n "$PIPELINE"      || die "pipeline script has a syntax error: ${PIPELINE}
 [[ "$PILOT" =~ ^[0-9]+$ ]]                 || die "--pilot must be a whole number"
 [[ "$MEM" =~ ^[0-9]+[KMGT]?$ ]]            || die "--mem must look like 48G or 49152M"
 [[ "$JAVA_MEM" =~ ^[0-9]+[kmgKMG]$ ]]      || die "--java-mem must look like 8g"
+[[ -z "$ESTIMATES" || -r "$ESTIMATES" ]]   || die "--estimates file not readable: ${ESTIMATES}"
 (( ${#PIPELINE_ARGS[@]} > 0 )) || die "no pipeline arguments: put them after '--' (at least --input-dir, --reference, --target-bed)"
 
 for a in "${PIPELINE_ARGS[@]}"; do
     case "$a" in
         --output-dir|--output-dir=*|--sample-sheet|--sample-sheet=*|--parallel-samples|--parallel-samples=*|--threads|--threads=*|--java-mem|--java-mem=*)
-            die "'${a%%=*}' is set per task by this script; leave it out of the pipeline arguments (use --cpus / --java-mem here)" ;;
+            die "'${a%%=*}' is set per task by this script; leave it out of the pipeline arguments (use --stage / --cpus / --java-mem here)" ;;
         --no-run-files|--run-files-only)
             die "'${a}' is set by this script (tasks: --no-run-files; finalize job: --run-files-only); leave it out of the pipeline arguments" ;;
+        --stop-after|--stop-after=*)
+            die "'--stop-after' is set per stage by this script; leave it out of the pipeline arguments (use --single-job to run all steps in one job)" ;;
     esac
 done
 
@@ -180,13 +217,27 @@ grep -q -e '--run-files-only)' "$PIPELINE" && RUN_FILES_ONCE=true
 [[ "$RUN_FILES_ONCE" == true ]] \
     || warn "this pipeline has no --no-run-files / --run-files-only (older than v2.0.18): every sample makes its own flowchart and MultiQC report"
 
+# v2.0.19 pipelines can stop after a step (--stop-after): one job array per stage; older ones: one job per sample
+if [[ "$SINGLE_JOB" != true ]] && ! grep -q -e '--stop-after)' "$PIPELINE"; then
+    warn "this pipeline has no --stop-after (older than v2.0.19): one job per sample (--single-job)"
+    SINGLE_JOB=true
+fi
+if [[ "$SINGLE_JOB" == true ]]; then
+    (( ${#STAGE_OVERRIDES[@]} == 0 )) || die "--stage needs the staged mode; with --single-job use --cpus / --mem / --time"
+    [[ -z "$ESTIMATES" ]] || warn "--estimates is used by the staged mode only; ignored with --single-job"
+else
+    [[ -z "$SINGLE_OPTS_GIVEN" ]] || die "${SINGLE_OPTS_GIVEN# } apply to --single-job only; in the staged mode use --stage NAME,CPUS[,MEM[,TIME]] (see --help)"
+fi
+
 # ------------------------------------------------------------------------------ selection
+# A sample is done when its last task line is OK for all steps (stage "all" or "post", or no stage column:
+# written before v2.0.19) with the same signature.
 SELECTED=("${ALL_SAMPLES[@]}")
 if [[ "$SKIP_DONE" == true ]]; then
     _keep=() _skipped=0
     for s in "${SELECTED[@]}"; do
         _st="${RUN_DIR}/samples/${s}/wrapper_status.tsv"
-        if [[ -s "$_st" ]] && tail -n 1 "$_st" | awk -F'\t' -v sig="$RUN_SIGNATURE" '$3 == "OK" && $11 == sig { ok = 1 } END { exit !ok }'; then
+        if [[ -s "$_st" ]] && tail -n 1 "$_st" | awk -F'\t' -v sig="$RUN_SIGNATURE" '$3 == "OK" && $11 == sig && ($12 == "" || $12 == "all" || $12 == "post") { ok = 1 } END { exit !ok }'; then
             _skipped=$(( _skipped + 1 ))
         else
             _keep+=("$s")
@@ -217,18 +268,80 @@ fi
 N=${#SELECTED[@]}
 (( N > 0 )) || { info "nothing to submit"; exit 0; }
 
+# ------------------------------------------------------------------------------ stage resources
+# java-mem in whole GB (rounded up), for the memory defaults
+JAVA_GB="$(awk -v m="$JAVA_MEM" 'BEGIN { u = tolower(substr(m, length(m))); v = substr(m, 1, length(m) - 1) + 0
+    g = (u == "g") ? v : (u == "m") ? v / 1024 : v / 1048576; printf "%d", (g == int(g)) ? g : int(g) + 1 }')"
+# largest FASTQ (R1+R2, GB) of this submission: the time limit of a stage array covers its largest sample
+MAX_GB="$(for s in "${SELECTED[@]}"; do printf '%s\n' "${FQ_BYTES[$s]:-0}"; done | sort -n | tail -n 1 | awk '{ printf "%.3f", $1 / 2^30 }')"
+# hours -> sbatch time, rounded up to 15 minutes, at least 1 hour (D-HH:MM:00 from 24 hours on)
+fmt_time() { awk -v h="$1" 'BEGIN { m = int(h * 60 / 15 + 0.999) * 15; if (m < 60) m = 60
+    d = int(m / 1440); m -= d * 1440; if (d > 0) printf "%d-%02d:%02d:00", d, int(m / 60), m % 60; else printf "%02d:%02d:00", int(m / 60), m % 60 }'; }
+# memory floor per stage (GB): what the stage starts with whatever an estimate says (assumptions)
+mem_floor() {
+    case "$1" in
+        trim)  echo 2 ;;
+        prep)  echo $(( JAVA_GB + 2 )) ;;
+        align) local st=$(( ${ST_CPUS[align]} / 2 )); (( st > 10 )) && st=10; (( st < 1 )) && st=1; echo $(( 8 + st )) ;;
+        post)  echo $(( JAVA_GB + 4 )) ;;
+    esac
+}
+if [[ "$SINGLE_JOB" != true ]]; then
+    # --stage overrides: CPUs first (the memory floor of align depends on them)
+    declare -A OV_MEM=() OV_TIME=()
+    for ov in "${STAGE_OVERRIDES[@]+"${STAGE_OVERRIDES[@]}"}"; do
+        IFS=',' read -r _n _c _m _t _rest <<< "$ov"
+        [[ -n "${ST_CPUS[$_n]+x}" ]] || die "--stage ${ov}: unknown stage '${_n}' (trim, prep, align, post)"
+        [[ -z "${_rest:-}" ]] || die "--stage ${ov}: expected NAME,CPUS[,MEM[,TIME]]"
+        if [[ -n "$_c" ]]; then [[ "$_c" =~ ^[1-9][0-9]*$ ]] || die "--stage ${ov}: CPUS must be a positive whole number"; ST_CPUS[$_n]="$_c"; fi
+        if [[ -n "${_m:-}" ]]; then [[ "$_m" =~ ^[0-9]+[KMGT]?$ ]] || die "--stage ${ov}: MEM must look like 40G"; OV_MEM[$_n]="$_m"; fi
+        if [[ -n "${_t:-}" ]]; then OV_TIME[$_n]="$_t"; fi
+    done
+    # defaults (assumptions, not measurements)
+    ST_MEM=([trim]="8G" [prep]="$(( JAVA_GB + 6 ))G" [align]="32G" [post]="$(( 2 * JAVA_GB + 8 ))G")
+    ST_TIME=([trim]="24:00:00" [prep]="24:00:00" [align]="24:00:00" [post]="24:00:00")
+    for st in "${STAGES[@]}"; do ST_SRC[$st]="default"; done
+    if [[ -n "$ESTIMATES" ]]; then
+        if [[ "$MAX_GB" == "0.000" ]]; then
+            warn "--estimates: no FASTQ sizes for the selected samples (no --input-dir?): the default time limits are used"
+        fi
+        for st in "${STAGES[@]}"; do
+            # stage  hours_per_gb  cpus  peak_mem_gb  samples
+            read -r _hpg _ecpu _peak < <(awk -F'\t' -v s="$st" '!/^#/ && $1 == s { print $2, $3, $4; f = 1; exit } END { if (!f) print "", "", "" }' "$ESTIMATES") || true
+            if [[ -z "${_hpg:-}" ]]; then warn "--estimates: no line for stage '${st}': default kept"; continue; fi
+            # memory: measured peak + 25 % + 1 GB, not below the floor
+            ST_MEM[$st]="$(awk -v p="$_peak" -v f="$(mem_floor "$st")" 'BEGIN { m = p * 1.25 + 1; m = (m == int(m)) ? m : int(m) + 1; if (m < f) m = f; printf "%dG", m }')"
+            # time: hours/GB x largest GB x 1.5 + 30 min; a threaded stage measured with more CPUs than now takes longer
+            if [[ "$MAX_GB" != "0.000" ]]; then
+                _scale="$(awk -v e="$_ecpu" -v c="${ST_CPUS[$st]}" -v t="${ST_THREADED[$st]}" 'BEGIN { r = (t == 1 && e > c) ? e / c : 1; print r }')"
+                ST_TIME[$st]="$(fmt_time "$(awk -v h="$_hpg" -v g="$MAX_GB" -v r="$_scale" 'BEGIN { print h * g * r * 1.5 + 0.5 }')")"
+            fi
+            ST_SRC[$st]="estimate"
+        done
+    fi
+    if (( ${#OV_MEM[@]} > 0 ));  then for st in "${!OV_MEM[@]}";  do ST_MEM[$st]="${OV_MEM[$st]}";   ST_SRC[$st]="--stage"; done; fi
+    if (( ${#OV_TIME[@]} > 0 )); then for st in "${!OV_TIME[@]}"; do ST_TIME[$st]="${OV_TIME[$st]}"; ST_SRC[$st]="--stage"; done; fi
+fi
+
 # ------------------------------------------------------------------------------ submission directory
 STAMP="$(date '+%Y%m%d_%H%M%S')"
 SUB="${RUN_DIR}/submissions/${STAMP}"
 _k=1; while [[ -e "$SUB" ]]; do _k=$(( _k + 1 )); SUB="${RUN_DIR}/submissions/${STAMP}_${_k}"; done
 mkdir -p "${SUB}/bin" "${RUN_DIR}/samples" "${RUN_DIR}/slurm_logs"
 cp "$PIPELINE" "${SUB}/bin/$(basename "$PIPELINE")"
-for f in twist_array_task.sh twist_array_finalize.sh profile_monitor.sh profile_summary.sh sacct_report.sh; do
+for f in twist_array_task.sh twist_array_finalize.sh profile_monitor.sh profile_summary.sh sacct_report.sh stage_estimates.sh; do
     cp "${HERE}/${f}" "${SUB}/bin/${f}"
 done
 printf '%s\n' "${SELECTED[@]}" > "${SUB}/samples.list"
 cp "$SAMPLE_SHEET" "${SUB}/sample_sheet.original.txt"
+# FASTQ size per sample, for stage_estimates.sh after the run (hours per GB)
+for s in "${SELECTED[@]}"; do [[ -n "${FQ_BYTES[$s]:-}" ]] && printf '%s\t%s\n' "$s" "${FQ_BYTES[$s]}"; done > "${SUB}/fastq_sizes.tsv"
 
+if [[ "$SINGLE_JOB" == true ]]; then
+    RUN_STAGES=(all); FINAL_STAGE="all"
+else
+    RUN_STAGES=("${STAGES[@]}"); FINAL_STAGE="post"
+fi
 {
     printf '# submit_twist_array.sh  %s  (sourced by twist_array_task.sh and twist_array_finalize.sh)\n' "$STAMP"
     printf 'RUN_DIR=%q\n'          "$RUN_DIR"
@@ -237,7 +350,7 @@ cp "$SAMPLE_SHEET" "${SUB}/sample_sheet.original.txt"
     printf 'PIPELINE_SOURCE=%q\n'  "$PIPELINE"
     printf 'BIN_DIR=%q\n'          "${SUB}/bin"
     printf 'SAMPLES_FILE=%q\n'     "${SUB}/samples.list"
-    printf 'CPUS=%q\n'             "$CPUS"
+    printf 'CPUS=%q\n'             "$( [[ "$SINGLE_JOB" == true ]] && echo "$CPUS" || echo "${ST_CPUS[post]}" )"
     printf 'MEM=%q\n'              "$MEM"
     printf 'TIME_LIMIT=%q\n'       "$TIME"
     printf 'JAVA_MEM=%q\n'         "$JAVA_MEM"
@@ -246,45 +359,84 @@ cp "$SAMPLE_SHEET" "${SUB}/sample_sheet.original.txt"
     printf 'JAVA_TOOL_OPTS=%q\n'   "$JAVA_TOOL_OPTS"
     printf 'RUN_SIGNATURE=%q\n'    "$RUN_SIGNATURE"
     printf 'RUN_FILES_ONCE=%q\n'   "$RUN_FILES_ONCE"
+    printf 'RUN_STAGES=('; printf ' %q' "${RUN_STAGES[@]}"; printf ' )\n'
+    printf 'FINAL_STAGE=%q\n'      "$FINAL_STAGE"
+    printf 'STAGE_STOP_trim=03\nSTAGE_STOP_prep=07\nSTAGE_STOP_align=08\nSTAGE_STOP_post=\nSTAGE_STOP_all=\n'
     printf 'PIPELINE_ARGS=('; printf ' %q' "${PIPELINE_ARGS[@]}"; printf ' )\n'
 } > "${SUB}/config.bash"
 bash -n "${SUB}/config.bash" || die "internal error: ${SUB}/config.bash is not valid bash"
 
 # ------------------------------------------------------------------------------ sbatch
 ARRAY_SPEC="0-$(( N - 1 ))"; (( MAX_RUNNING > 0 )) && ARRAY_SPEC+="%${MAX_RUNNING}"
-ARRAY_CMD=(sbatch --parsable --array="$ARRAY_SPEC" --job-name="$JOB_NAME" --partition="$PARTITION"
-           --nodes=1 --ntasks=1 --cpus-per-task="$CPUS" --mem="$MEM" --time="$TIME"
-           --chdir="$RUN_DIR" --output="${RUN_DIR}/slurm_logs/%x_%A_%a.out" --error="${RUN_DIR}/slurm_logs/%x_%A_%a.err"
-           "${SBATCH_EXTRA[@]+"${SBATCH_EXTRA[@]}"}"
-           "${SUB}/bin/twist_array_task.sh" "${SUB}/config.bash")
-fin_cmd() {   # fin_cmd ARRAY_ID
+show() { printf '%q ' "$@"; printf '\n'; }
+# stage_cmd STAGE CPUS MEM TIME PREV_ID  -> STAGE_CMD
+stage_cmd() {
+    local name="$JOB_NAME"; [[ "$1" != all ]] && name="${JOB_NAME}_$1"
+    STAGE_CMD=(sbatch --parsable --array="$ARRAY_SPEC" --job-name="$name" --partition="$PARTITION"
+               --nodes=1 --ntasks=1 --cpus-per-task="$2" --mem="$3" --time="$4")
+    [[ -n "$5" ]] && STAGE_CMD+=(--dependency="aftercorr:$5" --kill-on-invalid-dep=yes)
+    STAGE_CMD+=(--chdir="$RUN_DIR" --output="${RUN_DIR}/slurm_logs/%x_%A_%a.out" --error="${RUN_DIR}/slurm_logs/%x_%A_%a.err"
+                "${SBATCH_EXTRA[@]+"${SBATCH_EXTRA[@]}"}"
+                "${SUB}/bin/twist_array_task.sh" "${SUB}/config.bash" "$1")
+}
+fin_cmd() {   # fin_cmd ID[:ID...]  (the finalize job gets them comma-separated)
     FIN_CMD=(sbatch --parsable --dependency="afterany:$1" --kill-on-invalid-dep=yes --job-name="${JOB_NAME}_finalize"
              --partition="$PARTITION" --nodes=1 --ntasks=1 --cpus-per-task=2 --mem="$FIN_MEM" --time="$FIN_TIME"
              --chdir="$RUN_DIR" --output="${RUN_DIR}/slurm_logs/%x_%j.out" --error="${RUN_DIR}/slurm_logs/%x_%j.err"
              "${SBATCH_EXTRA[@]+"${SBATCH_EXTRA[@]}"}"
-             "${SUB}/bin/twist_array_finalize.sh" "${SUB}/config.bash" "$1")
+             "${SUB}/bin/twist_array_finalize.sh" "${SUB}/config.bash" "${1//:/,}")
 }
-show() { printf '%q ' "$@"; printf '\n'; }
 
 info "submission dir : ${SUB}"
-info "tasks          : ${N} (array ${ARRAY_SPEC}); per task ${CPUS} CPUs, ${MEM}, ${TIME}, java-mem ${JAVA_MEM}; profile=${PROFILE}"
-info "reserved       : $(( N * CPUS )) CPU slots in total, at most $(( (MAX_RUNNING > 0 && MAX_RUNNING < N ? MAX_RUNNING : N) * CPUS )) at the same time"
+if [[ "$SINGLE_JOB" == true ]]; then
+    info "mode           : one job per sample (--single-job)"
+    info "tasks          : ${N} (array ${ARRAY_SPEC}); per task ${CPUS} CPUs, ${MEM}, ${TIME}, java-mem ${JAVA_MEM}; profile=${PROFILE}"
+    info "reserved       : $(( N * CPUS )) CPU slots in total, at most $(( (MAX_RUNNING > 0 && MAX_RUNNING < N ? MAX_RUNNING : N) * CPUS )) at the same time"
+else
+    info "mode           : staged, ${#STAGES[@]} job arrays of ${N} task(s) (array ${ARRAY_SPEC}); java-mem ${JAVA_MEM}; profile=${PROFILE}"
+    info "largest FASTQ  : ${MAX_GB} GB (time limits cover it)${ESTIMATES:+; estimates: ${ESTIMATES}}"
+    for st in "${STAGES[@]}"; do
+        info "$(printf '  %-6s steps %-6s %3s CPUs  %6s  %11s  (%s)' "$st" \
+            "$(case "$st" in trim) echo 01-03 ;; prep) echo 04-07 ;; align) echo 08 ;; post) echo 09-24 ;; esac)" \
+            "${ST_CPUS[$st]}" "${ST_MEM[$st]}" "${ST_TIME[$st]}" "${ST_SRC[$st]}")"
+    done
+fi
 
 if [[ "$DRY_RUN" == true ]]; then
-    fin_cmd "<ARRAY_JOB_ID>"
-    { show "${ARRAY_CMD[@]}"; [[ "$FINALIZE" == true ]] && show "${FIN_CMD[@]}"; } | tee "${SUB}/sbatch_commands.txt"
+    {
+        if [[ "$SINGLE_JOB" == true ]]; then
+            stage_cmd all "$CPUS" "$MEM" "$TIME" ""; show "${STAGE_CMD[@]}"; ids="<ARRAY_JOB_ID>"
+        else
+            prev="" ids=""
+            for st in "${STAGES[@]}"; do
+                stage_cmd "$st" "${ST_CPUS[$st]}" "${ST_MEM[$st]}" "${ST_TIME[$st]}" "$prev"; show "${STAGE_CMD[@]}"
+                prev="<${st^^}_JOB_ID>"; ids+="${ids:+:}${prev}"
+            done
+        fi
+        if [[ "$FINALIZE" == true ]]; then fin_cmd "$ids"; show "${FIN_CMD[@]}"; fi
+    } | tee "${SUB}/sbatch_commands.txt"
     info "--dry-run: nothing submitted (the submission directory was written so you can inspect it)"
     exit 0
 fi
 command -v sbatch >/dev/null 2>&1 || die "sbatch not found (run this on the cluster login node)"
 
-ARRAY_ID="$("${ARRAY_CMD[@]}")" || die "sbatch (array) failed"
-ARRAY_ID="${ARRAY_ID%%;*}"
-show "${ARRAY_CMD[@]}" > "${SUB}/sbatch_commands.txt"
-info "array job      : ${ARRAY_ID}"
+: > "${SUB}/sbatch_commands.txt"
+IDS=() prev=""
+for st in "${RUN_STAGES[@]}"; do
+    if [[ "$st" == all ]]; then stage_cmd all "$CPUS" "$MEM" "$TIME" ""
+    else stage_cmd "$st" "${ST_CPUS[$st]}" "${ST_MEM[$st]}" "${ST_TIME[$st]}" "$prev"; fi
+    _id="$("${STAGE_CMD[@]}")" || die "sbatch (${st}) failed$( (( ${#IDS[@]} > 0 )) && printf '; already submitted, cancel with: scancel %s' "${IDS[*]}" )"
+    _id="${_id%%;*}"
+    show "${STAGE_CMD[@]}" >> "${SUB}/sbatch_commands.txt"
+    printf '%s\t%s\n' "$st" "$_id" >> "${SUB}/array_job_ids.tsv"
+    info "$(printf 'array %-6s: %s' "$st" "$_id")"
+    IDS+=("$_id"); prev="$_id"
+done
+ARRAY_ID="${IDS[0]}"
+_all_ids="$(IFS=:; echo "${IDS[*]}")"
 if [[ "$FINALIZE" == true ]]; then
-    fin_cmd "$ARRAY_ID"
-    FIN_ID="$("${FIN_CMD[@]}")" || die "sbatch (finalize) failed; the array job ${ARRAY_ID} IS submitted"
+    fin_cmd "$_all_ids"
+    FIN_ID="$("${FIN_CMD[@]}")" || die "sbatch (finalize) failed; the array job(s) ${IDS[*]} ARE submitted"
     FIN_ID="${FIN_ID%%;*}"
     show "${FIN_CMD[@]}" >> "${SUB}/sbatch_commands.txt"
     info "finalize job   : ${FIN_ID} (starts when all tasks have ended, whatever their state)"
@@ -295,9 +447,9 @@ printf '%s\n' "$ARRAY_ID" > "${SUB}/array_job_id"
 cat <<EOF
 
 Follow the run:
-  squeue -u \$USER -r -j ${ARRAY_ID}                      # one line per task
-  tail -f ${RUN_DIR}/slurm_logs/${JOB_NAME}_${ARRAY_ID}_<task>.out
-  bash ${SUB}/bin/sacct_report.sh ${ARRAY_ID}               # CPU / memory efficiency per task (also while running)
+  squeue -u \$USER -r                                       # one line per task (staged: per stage)
+  tail -f ${RUN_DIR}/slurm_logs/<job name>_<array job>_<task>.out
+  bash ${SUB}/bin/sacct_report.sh ${IDS[*]}                 # CPU / memory efficiency per task (also while running)
 Per sample: ${RUN_DIR}/samples/<SAMPLE>/   (BAMs, qc/, logs/, wrapper_status.tsv, resources/)
 Resume or retry failed samples: run the SAME command again with --skip-done (checkpoints skip finished steps).
 EOF
