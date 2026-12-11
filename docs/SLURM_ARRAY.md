@@ -67,8 +67,10 @@ bash slurm/submit_twist_array.sh \
 
 ```
 <run>/
-  samples/<SAMPLE>/            --output-dir of that sample's pipeline run: BAMs, qc/, logs/, tmp/, .checkpoints/,
-                               pipeline_flowchart.*, its own MultiQC report
+  samples/<SAMPLE>/            --output-dir of that sample's pipeline run: BAMs, qc/, logs/, tmp/, .checkpoints/
+                               (since v2.0.18 no flowchart or MultiQC report per sample: --no-run-files)
+  run_info/                    made once by the finalize job (pipeline --run-files-only): pipeline_flowchart.*,
+                               qc/multiqc_config.yaml, logs/, run_files.out
   samples/<SAMPLE>/wrapper_status.tsv      one line per task: OK / FAILED / TERMINATED, exit code, run signature
   samples/<SAMPLE>/resources/profile_<arrayjob>_<task>.tsv (+ .summary.txt)
   final_bams/                  symlinks to every OK sample's final BAM, VCR BAM and indexes
@@ -113,13 +115,14 @@ Limits: everything is sampled, so a process shorter than the interval is missing
 CPU time is still in the cgroup total) and a memory peak between two samples can be missed. Page cache is not
 counted as memory use (the kernel can drop it). Hence the margin.
 
-## Not built: pipeline changes that would help further (need a go-ahead; not part of v2.0.17)
+## Not built: pipeline changes that would help further (need a go-ahead)
 
-None of these change records; each one would need the usual header block and tests. v2.0.17 only fixed
-`run_tool()` and added the output-directory lock. These ideas wait for profiles of real runs (see above).
+None of these change records; each one would need the usual header block and tests. v2.0.17 fixed `run_tool()`
+and added the output-directory lock; v2.0.18 makes the run files (flowchart, MultiQC config and report) once per
+run instead of once per sample (`--no-run-files` / `--run-files-only`).
 
 1. **One shared output directory for parallel processes**: write the awk programs, the self-test files and the
-   interval lists under per-process names, and add `--no-multiqc`. Array tasks could then share one output
+   interval lists under per-process names. Array tasks could then share one output
    directory like the batch jobs do now. The v2.0.17 lock (one run per output directory) would then have to
    become a lock per sample.
 2. **Stages with their own resources**: `--stop-after 09` / `--resume-after 09`, so steps 01-09 (cutadapt and the

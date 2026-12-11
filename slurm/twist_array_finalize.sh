@@ -10,7 +10,9 @@
 # first and the rest later), not only those of this submission.
 #   RUN_DIR/run_status.tsv            last task result per sample + the final BAM(s)
 #   RUN_DIR/final_bams/               symlinks to every sample's final BAM / VCR BAM and their indexes
-#   RUN_DIR/multiqc/multiqc_report.html   one report over all samples (the per-sample reports stay too)
+#   RUN_DIR/run_info/                 the run files, made once (v2.0.18 pipelines, --run-files-only):
+#                                     pipeline_flowchart.md/.html, qc/multiqc_config.yaml, logs/
+#   RUN_DIR/multiqc/multiqc_report.html   one report over all samples (older pipelines also leave a report per sample)
 #   RUN_DIR/resources/                profile_summary.txt (+ TSV tables) and sacct_<array>.txt
 # Exit 1 when a sample of THIS submission did not finish OK.
 # ==============================================================================
@@ -63,15 +65,36 @@ done
 log "samples OK: ${n_ok}, not OK: ${n_bad}; table: ${STATUS_TSV}"
 (( ${#bad_this[@]} > 0 )) && log "not OK in this submission: ${bad_this[*]}"
 
+# ------------------------------------------------------------------------------ run files (v2.0.18)
+# The flowchart and the MultiQC config describe the whole run: made once here, with the same pipeline arguments
+# as the tasks. Non-fatal: without them MultiQC still runs (with the config of a sample, if an older pipeline
+# left one, or without a config).
+RUN_INFO="${RUN_DIR}/run_info"
+if [[ "${RUN_FILES_ONCE:-false}" == true ]]; then
+    mkdir -p "$RUN_INFO"
+    if bash "$PIPELINE" --run-files-only --output-dir "$RUN_INFO" \
+            --sample-sheet "${SUB_DIR}/sample_sheet.original.txt" \
+            --parallel-samples 1 --threads "${CPUS:-1}" --java-mem "${JAVA_MEM:-8g}" \
+            "${PIPELINE_ARGS[@]+"${PIPELINE_ARGS[@]}"}" > "${RUN_INFO}/run_files.out" 2>&1; then
+        log "run files: ${RUN_INFO}/pipeline_flowchart.html, ${RUN_INFO}/qc/multiqc_config.yaml"
+    else
+        log "run files failed (non-fatal): see ${RUN_INFO}/run_files.out"
+    fi
+fi
+
 # ------------------------------------------------------------------------------ MultiQC over all samples
-# The QC files of a sample are in samples/<S>/qc/<S>/; the per-sample report and its _data dir are left out.
+# The QC files of a sample are in samples/<S>/qc/<S>/; a per-sample report and its _data dir are left out.
 qc_dirs=()
 for d in "${RUN_DIR}"/samples/*/qc/*/; do
     case "$(basename "$d")" in multiqc*) continue ;; esac
     qc_dirs+=("$d")
 done
 cfg_src=""
-for f in "${RUN_DIR}"/samples/*/qc/multiqc_config.yaml; do cfg_src="$f"; break; done
+if [[ -s "${RUN_INFO}/qc/multiqc_config.yaml" ]]; then
+    cfg_src="${RUN_INFO}/qc/multiqc_config.yaml"
+else
+    for f in "${RUN_DIR}"/samples/*/qc/multiqc_config.yaml; do cfg_src="$f"; break; done
+fi
 if (( ${#qc_dirs[@]} == 0 )); then
     log "MultiQC skipped: no QC directories found"
 else
@@ -92,7 +115,7 @@ else
     fi
     cfg="${RUN_DIR}/multiqc/multiqc_config.yaml"
     if [[ -n "$cfg_src" ]]; then
-        # same config as the per-sample reports, with a report_comment that describes the aggregate
+        # the run's MultiQC config (or a sample's, from an older pipeline), with a report_comment for the aggregate
         _rd="${RUN_DIR//\\/\\\\}"; _rd="${_rd//\"/\\\"}"
         awk -v c="report_comment: \"Aggregate of ${#qc_dirs[@]} sample QC folder(s) in ${_rd}; one pipeline run per sample (SLURM array ${ARRAY_ID:-?})\"" \
             '/^report_comment:/ { print c; next } { print }' "$cfg_src" > "$cfg"

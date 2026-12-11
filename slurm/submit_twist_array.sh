@@ -7,8 +7,11 @@
 # Run it on the login node. It submits
 #   1. an array job: task i = sample i, each with its own --output-dir DIR/samples/<SAMPLE>,
 #      --parallel-samples 1, --threads = --cpus, and (by default) a resource profile of the run;
-#   2. a small finalize job (afterany): run status table, final_bams/ symlinks, ONE MultiQC report over
-#      all samples in DIR, the cross-sample resource summary and a sacct efficiency report.
+#   2. a small finalize job (afterany): run status table, final_bams/ symlinks, the run files (flowchart and
+#      MultiQC config, made once in DIR/run_info/ with --run-files-only), ONE MultiQC report over all samples
+#      in DIR, the cross-sample resource summary and a sacct efficiency report.
+# With a pipeline of v2.0.18 or later every task gets --no-run-files, so no sample makes its own flowchart or
+# MultiQC report. An older pipeline (--pipeline) has no such options: then every sample makes them, as before.
 # The pipeline script itself is not changed; a copy is frozen per submission (DIR/submissions/<stamp>/bin)
 # so editing the repo while tasks are queued does not affect them.
 #
@@ -37,7 +40,7 @@
 #   --dry-run                write the submission directory and print the sbatch commands; submit nothing
 #
 # Owned by this script, so NOT allowed after '--':
-#   --output-dir --sample-sheet --parallel-samples --threads --java-mem
+#   --output-dir --sample-sheet --parallel-samples --threads --java-mem --no-run-files --run-files-only
 #
 # Example
 #   bash slurm/submit_twist_array.sh --run-dir /groups/umcg-xxx/tmp02/projects/run42 \
@@ -111,6 +114,8 @@ for a in "${PIPELINE_ARGS[@]}"; do
     case "$a" in
         --output-dir|--output-dir=*|--sample-sheet|--sample-sheet=*|--parallel-samples|--parallel-samples=*|--threads|--threads=*|--java-mem|--java-mem=*)
             die "'${a%%=*}' is set per task by this script; leave it out of the pipeline arguments (use --cpus / --java-mem here)" ;;
+        --no-run-files|--run-files-only)
+            die "'${a}' is set by this script (tasks: --no-run-files; finalize job: --run-files-only); leave it out of the pipeline arguments" ;;
     esac
 done
 
@@ -168,6 +173,12 @@ fi
 # ------------------------------------------------------------------------------ signature
 _sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -c1-16; else cksum | tr ' ' '-'; fi; }
 RUN_SIGNATURE="$( { cat "$PIPELINE"; printf '\0'; printf '%q ' "${PIPELINE_ARGS[@]}"; } | _sha )"
+
+# v2.0.18 pipelines make the run files (flowchart, MultiQC config) once, in the finalize job; older ones per sample
+RUN_FILES_ONCE=false
+grep -q -e '--run-files-only)' "$PIPELINE" && RUN_FILES_ONCE=true
+[[ "$RUN_FILES_ONCE" == true ]] \
+    || warn "this pipeline has no --no-run-files / --run-files-only (older than v2.0.18): every sample makes its own flowchart and MultiQC report"
 
 # ------------------------------------------------------------------------------ selection
 SELECTED=("${ALL_SAMPLES[@]}")
@@ -234,6 +245,7 @@ cp "$SAMPLE_SHEET" "${SUB}/sample_sheet.original.txt"
     printf 'PROFILE_INTERVAL=%q\n' "$PROFILE_INTERVAL"
     printf 'JAVA_TOOL_OPTS=%q\n'   "$JAVA_TOOL_OPTS"
     printf 'RUN_SIGNATURE=%q\n'    "$RUN_SIGNATURE"
+    printf 'RUN_FILES_ONCE=%q\n'   "$RUN_FILES_ONCE"
     printf 'PIPELINE_ARGS=('; printf ' %q' "${PIPELINE_ARGS[@]}"; printf ' )\n'
 } > "${SUB}/config.bash"
 bash -n "${SUB}/config.bash" || die "internal error: ${SUB}/config.bash is not valid bash"

@@ -10,6 +10,8 @@
 #                                         .checkpoints/, logs/ or the self-test files the pipeline
 #                                         writes into {output-dir}/tmp at every start
 #   --sample-sheet <that one sample>  --parallel-samples 1  --threads <allocated CPUs>  --java-mem <submission>
+#   --no-run-files                    (v2.0.18 pipelines) no flowchart / MultiQC per sample; the finalize job
+#                                     makes them once for the run
 # plus the pipeline arguments given to submit_twist_array.sh after '--'.
 # With profiling on, profile_monitor.sh samples CPU / memory / I/O of the pipeline's process tree.
 # Result: one line in RUN_DIR/samples/SAMPLE/wrapper_status.tsv (OK / FAILED / TERMINATED, exit code,
@@ -38,8 +40,10 @@ JOBTAG="${SLURM_ARRAY_JOB_ID:-local}_${SLURM_ARRAY_TASK_ID:-0}"
 
 cmd=(bash "$PIPELINE"
      --output-dir "$OUT" --sample-sheet "$SHEET"
-     --parallel-samples 1 --threads "$CPUS" --java-mem "$JAVA_MEM"
-     "${PIPELINE_ARGS[@]+"${PIPELINE_ARGS[@]}"}")
+     --parallel-samples 1 --threads "$CPUS" --java-mem "$JAVA_MEM")
+# v2.0.18: the flowchart and the MultiQC config/report are made once for the run, by the finalize job
+[[ "${RUN_FILES_ONCE:-false}" == true ]] && cmd+=(--no-run-files)
+cmd+=("${PIPELINE_ARGS[@]+"${PIPELINE_ARGS[@]}"}")
 if [[ -n "${JAVA_TOOL_OPTS:-}" ]]; then export JAVA_TOOL_OPTIONS="$JAVA_TOOL_OPTS"; fi
 
 printf '[twist-array] sample      : %s  (task %s of submission %s)\n' "$SAMPLE" "$idx" "$(basename "$(dirname "$CONFIG")")"

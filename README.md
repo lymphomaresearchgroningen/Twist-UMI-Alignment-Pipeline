@@ -118,6 +118,8 @@ sampleC
 | `--cleanup-intermediate` | Remove large intermediate files as soon as it is safe |
 | `--force` | Ignore checkpoints and rerun all steps |
 | `--break-lock` | (v2.0.17) Remove the output-directory lock `{output-dir}/.pipeline.lock` without checking whether its run is still alive; only for a lock left by a run that is known to be gone |
+| `--no-run-files` | (v2.0.18) Do not make the files that describe the whole run (flowchart, MultiQC config and report); for runs that are one part of a larger run, such as the tasks of the job array |
+| `--run-files-only` | (v2.0.18) Make only the flowchart and the MultiQC config in `--output-dir`, then stop; used once per run by the job array's finalize job |
 | `--base-modules STR` | Space-separated extra modules to load first |
 
 ### Module overrides
@@ -172,8 +174,8 @@ sbatch --partition=cpu_r6515 --cpus-per-task=60 --mem=450G --time=24:00:00 \
 ### SLURM job array: one task per sample (recommended for many samples)
 
 `slurm/submit_twist_array.sh` runs the unchanged pipeline as a job array (one sample per task, each in its own
-output directory), profiles CPU, memory and I/O per pipeline step, and adds a finalize job that makes one MultiQC
-report over all samples. Start with a small pilot to measure what a sample needs:
+output directory), profiles CPU, memory and I/O per pipeline step, and adds a finalize job that makes the flowchart
+and one MultiQC report for the whole run. Start with a small pilot to measure what a sample needs:
 
 ```bash
 bash slurm/submit_twist_array.sh \

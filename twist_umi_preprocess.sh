@@ -1,10 +1,54 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# twist_umi_preprocess.sh                                              v2.0.17
+# twist_umi_preprocess.sh                                              v2.0.18
 #
 # FASTQ (demultiplexed, PE150) -> consensus OR UMI-aware-deduplicated BAM
 # BACKBONE: Twist Bioscience Tech Note DOC-001337 REV 1.0
 # AUTHOR:   Nick Veltmaat
+#
+# CHANGES IN v2.0.18:
+#
+#   WHY
+#     A run that is one part of a larger run (the job-array wrapper in slurm/ gives every sample its own --output-dir)
+#     made its own copy of the files that describe the whole run: pipeline_flowchart.md/.html, qc/multiqc_config.yaml
+#     and a MultiQC report over its own QC. None of them depends on the sample; they are built from the options, the
+#     module names and the resolved aligner. The wrapper's finalize job already makes one MultiQC report over all
+#     samples. Splitting a sample into jobs per stage (planned) would multiply these copies again.
+#
+#   CHANGE: --no-run-files and --run-files-only   (new)
+#     --no-run-files skips generate_flowchart, generate_multiqc_config and the MultiQC step; everything else runs.
+#     --run-files-only runs the start-up up to resolve_aligner (lock, input checks, modules, aligner), writes the
+#     flowchart and the MultiQC config into --output-dir and stops: no samples, no interval lists, no self-tests, no
+#     MultiQC. The two options exclude each other.
+#     slurm/: every array task gets --no-run-files; the finalize job runs --run-files-only once into <run>/run_info/
+#     and uses that MultiQC config for the report over all samples.
+#
+#   UNCHANGED ON PURPOSE
+#     Without the new options the pipeline behaves as v2.0.17: a batch run makes its flowchart and MultiQC report.
+#     Records, tools, step order, checkpoints and resume. The start-up checks, self-tests and interval lists stay in
+#     every run: they test the node the run is on, and array tasks are scheduled independently of each other.
+#
+#   KNOWN LIMITS
+#     - With --run-files-only, "Started" in the flowchart is the moment the run files were made, and the aligner is
+#       the one resolved on that node. Every sample log keeps its own start time and aligner.
+#     - --run-files-only stops when --input-dir no longer exists: validate_inputs then checks whether samples still
+#       need their raw FASTQs, and that output directory has no checkpoints. The finalize job treats it as non-fatal.
+#
+#   TESTS  (Windows 11, Git Bash, bash 5.3; shellcheck not available)
+#     bash -n on this script and the slurm/ scripts. With a stub 'module' and fake reference, index, BED and FASTQ
+#     files (66 checks, all passed):
+#     - this script with --run-files-only: exit 0; pipeline_flowchart.md/.html and qc/multiqc_config.yaml written, with
+#       the given threads and Java heap; no checkpoint files, no interval lists, no RAM check or self-test, no sample,
+#       no MultiQC report; lock removed. Both options together: stops before the output directory exists. Without
+#       --input-dir: stops at input validation (the known limit), lock removed. --help lists both options.
+#     - a copy of this script with the node checks, process_sample and multiqc stubbed: by default the flowchart and
+#       the MultiQC config are written and MultiQC is called with that config; with --no-run-files none of the three,
+#       both samples still processed.
+#     - slurm/: submit refuses both options after '--'; a dry run records that the pipeline supports them (a v2.0.17
+#       pipeline: not, with a warning); tasks get --no-run-files only then; finalize writes run_info/ with the tasks'
+#       threads and Java heap and gives MultiQC the run's config with the aggregate report_comment; with a v2.0.17
+#       pipeline it behaves as before; when --run-files-only fails, finalize logs it and MultiQC runs without a config.
+#     Not tested: a real run (the tools, Nibbler's module system, records unchanged).
 #
 # CHANGES IN v2.0.17:
 #
@@ -785,6 +829,10 @@
 #   sbatch ... --mode dedup --error-rate \
 #     --known-sites /path/to/Homo_sapiens_assembly38.dbsnp138.vcf.gz
 #
+# QUICK START (v2.0.18: run files once per run; only relevant for runs that are part of a larger run):
+#   Normal runs need nothing: the flowchart and the MultiQC report are made as before. The job-array wrapper
+#   (slurm/submit_twist_array.sh) passes --no-run-files to every sample and makes them once with --run-files-only.
+#
 # QUICK START (v2.0.17: one run per --output-dir; a failing tool stops its sample with the tool's exit status):
 #   A second run on the same --output-dir stops at start-up ("Another pipeline run is using ..."): wait for the first
 #   one, or use another --output-dir. A lock left by a killed run is removed automatically when sacct or the PID shows
@@ -831,7 +879,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-readonly SCRIPT_VERSION="2.0.17"
+readonly SCRIPT_VERSION="2.0.18"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_START="$(date '+%Y-%m-%dT%H:%M:%S')"
@@ -883,6 +931,8 @@ DO_BG_QC=false
 PARALLEL_SAMPLES=1
 FORCE=false
 BREAK_LOCK=false            # v2.0.17: remove an existing output-directory lock without checking its owner
+NO_RUN_FILES=false          # v2.0.18: skip the run-level files (flowchart, MultiQC config + report)
+RUN_FILES_ONLY=false        # v2.0.18: make only the run-level files, then stop
 
 # -- Aligner (v2.0.13) ---------------------------------------------------------
 ALIGNER="auto"            # auto | bwa-mem2 | bwa   (auto: bwa-mem2 if usable, else bwa)
@@ -1176,6 +1226,13 @@ OPTIONAL
                       whether its run is still alive. Only for a lock left by a run that is
                       known to be gone (a lock of a finished or killed run is removed
                       automatically when sacct or the PID shows it is gone)
+  --no-run-files      (v2.0.18) Do not make the files that describe the whole run: the
+                      flowchart, the MultiQC config and the MultiQC report. For runs that are
+                      one part of a larger run (the job-array wrapper in slurm/ makes them
+                      once, with --run-files-only)
+  --run-files-only    (v2.0.18) Make only those files in --output-dir (pipeline_flowchart.md,
+                      pipeline_flowchart.html, qc/multiqc_config.yaml) and stop: no samples,
+                      no MultiQC. Needs the same arguments as the samples' runs
   --base-modules STR  Space-separated extra modules to load first
 
 ALIGNER  (v2.0.13)
@@ -1341,6 +1398,8 @@ parse_args() {
             --cleanup-intermediate)  DO_INTERMEDIATE_CLEANUP=true; shift  ;;
             --force)                 FORCE=true;                  shift   ;;
             --break-lock)            BREAK_LOCK=true;             shift   ;;
+            --no-run-files)          NO_RUN_FILES=true;           shift   ;;
+            --run-files-only)        RUN_FILES_ONLY=true;         shift   ;;
             --base-modules)          BASE_MODULES="$2";           shift 2 ;;
             --mod-bwa)               MOD_BWA="$2";                shift 2 ;;
             --mod-samtools)          MOD_SAMTOOLS="$2";           shift 2 ;;
@@ -1355,6 +1414,10 @@ parse_args() {
             *) die "Unknown argument: '$1'. See --help." ;;
         esac
     done
+    # v2.0.18: checked here, before the output directory or its lock is made
+    [[ "$NO_RUN_FILES" == true && "$RUN_FILES_ONLY" == true ]] \
+        && die "--no-run-files and --run-files-only exclude each other"
+    return 0
 }
 
 # ==============================================================================
@@ -5421,6 +5484,7 @@ main() {
     log "  Cleanup tmp (end)      : ${DO_CLEANUP}"
     log "  Cleanup intermediate   : ${DO_INTERMEDIATE_CLEANUP}"
     log "  Force re-run           : ${FORCE}"
+    log "  Run files              : $( if [[ "$RUN_FILES_ONLY" == true ]]; then echo "ONLY (--run-files-only: flowchart + MultiQC config, no samples)"; elif [[ "$NO_RUN_FILES" == true ]]; then echo "no (--no-run-files: flowchart and MultiQC are made for the whole run elsewhere)"; else echo "yes (flowchart, MultiQC config + report)"; fi )"
     log "  Author                 : ${SCRIPT_AUTHOR}"
     log "  Command                : ${_PIPELINE_CMD}"
     log "  Module BWA             : ${MOD_BWA}"
@@ -5434,6 +5498,18 @@ main() {
     log "  Module MultiQC         : ${MOD_MULTIQC}"
     log "  Module R               : ${MOD_R:-[not configured]}"
     log "====================="
+
+    # v2.0.18: only the files that describe the whole run. They need the options, the module names and the
+    # resolved aligner, nothing from the checks, self-tests or interval lists below.
+    if [[ "$RUN_FILES_ONLY" == true ]]; then
+        generate_flowchart
+        generate_multiqc_config
+        step "RUN FILES DONE"
+        log "Flowchart : ${OUTPUT_DIR}/pipeline_flowchart.html"
+        log "MultiQC   : config ${OUTPUT_DIR}/qc/multiqc_config.yaml (no report: --run-files-only)"
+        log "Log       : ${LOGFILE}"
+        return 0
+    fi
 
     check_ram
     probe_modules
@@ -5463,7 +5539,7 @@ main() {
 
     check_disk_space "$OUTPUT_DIR" 150
     prepare_interval_lists
-    generate_flowchart
+    if [[ "$NO_RUN_FILES" != true ]]; then generate_flowchart; fi
 
     mapfile -t SAMPLES < <(
         tr -d '\r' < "$SAMPLE_SHEET" \
@@ -5529,20 +5605,22 @@ main() {
     done
 
     # -- MultiQC ---------------------------------------------------------------
-    generate_multiqc_config
-    step "MultiQC -- aggregating QC reports"
-    _LAST_TOOLSET=""
-    activate_tools multiqc
-    if multiqc \
-            --outdir "${OUTPUT_DIR}/qc" \
-            --filename "multiqc_report" \
-            --config "${OUTPUT_DIR}/qc/multiqc_config.yaml" \
-            --force \
-            "${OUTPUT_DIR}/qc" \
-            >> "${LOGFILE}" 2>&1; then
-        log "[OK] MultiQC: ${OUTPUT_DIR}/qc/multiqc_report.html"
-    else
-        warn "MultiQC non-zero exit -- report may be incomplete."
+    if [[ "$NO_RUN_FILES" != true ]]; then
+        generate_multiqc_config
+        step "MultiQC -- aggregating QC reports"
+        _LAST_TOOLSET=""
+        activate_tools multiqc
+        if multiqc \
+                --outdir "${OUTPUT_DIR}/qc" \
+                --filename "multiqc_report" \
+                --config "${OUTPUT_DIR}/qc/multiqc_config.yaml" \
+                --force \
+                "${OUTPUT_DIR}/qc" \
+                >> "${LOGFILE}" 2>&1; then
+            log "[OK] MultiQC: ${OUTPUT_DIR}/qc/multiqc_report.html"
+        else
+            warn "MultiQC non-zero exit -- report may be incomplete."
+        fi
     fi
 
     step "PIPELINE SUMMARY"
@@ -5556,8 +5634,13 @@ main() {
     if [[ "$DO_VCR" == true ]]; then
         log "VCR BAMs  : ${OUTPUT_DIR}/*.${PIPELINE_MODE}.vcr.bam$( [[ "$VCR_ONLY" == true ]] && printf '  (--vcr-only: full BAMs removed where verified)' )"
     fi
-    log "MultiQC   : ${OUTPUT_DIR}/qc/multiqc_report.html"
-    log "Flowchart : ${OUTPUT_DIR}/pipeline_flowchart.html"
+    if [[ "$NO_RUN_FILES" == true ]]; then
+        log "MultiQC   : not made here (--no-run-files); the QC files are in ${OUTPUT_DIR}/qc"
+        log "Flowchart : not made here (--no-run-files)"
+    else
+        log "MultiQC   : ${OUTPUT_DIR}/qc/multiqc_report.html"
+        log "Flowchart : ${OUTPUT_DIR}/pipeline_flowchart.html"
+    fi
     log "Log       : ${LOGFILE}"
 
     if [[ ${#FAILED_SAMPLES[@]} -gt 0 ]]; then
