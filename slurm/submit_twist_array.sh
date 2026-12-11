@@ -19,6 +19,12 @@
 #   earlier run, or by stage_estimates.sh from the profile of an earlier run) and the FASTQ size of the largest
 #   sample of this submission. Without it, the defaults below are used: they are assumptions, not measurements.
 #   --stage overrides one stage.
+#   --wave-size N: the samples go in waves of about N. Between the stages a sample keeps its large intermediate
+#   files on disk (after prep: the unaligned UMI BAM and the FASTQs for the aligner; after align: that BAM and the
+#   aligned BAM) until step 09 at the start of post. Trim and prep are fast and post is slow, so without waves
+#   nearly every sample of a large submission can be waiting with those files at the same time. With waves, the
+#   trim of wave k waits until the align of wave k-1 and the post of wave k-2 have ended: at most two waves are
+#   in progress, and only one of them before post.
 # --single-job: one job per sample with --cpus / --mem / --time, as before v2.0.19 (also used automatically
 #   with an older pipeline).
 #
@@ -42,6 +48,8 @@
 #                            estimate or default, e.g. --stage align,16  or  --stage post,,40G,12:00:00
 #                            defaults: trim 32 CPUs 8G | prep 4 CPUs java-mem+6G | align 32 CPUs 32G |
 #                            post 4 CPUs 2 x java-mem+8G; 24:00:00 each (assumptions, not measurements)
+#   --wave-size N            staged: samples in waves of about N (equal sizes), to limit the disk space of the
+#                            intermediate files; see above                                     [0 = one wave]
 #   --single-job             one job per sample (no stages); then:
 #     --cpus N               CPUs per sample task                                                   [8]
 #     --mem SIZE             memory per sample task (sbatch --mem)                                  [48G]
@@ -80,7 +88,7 @@ REPO="$(dirname "$HERE")"
 RUN_DIR="" SAMPLE_SHEET="" PIPELINE="${REPO}/twist_umi_preprocess.sh"
 CPUS=8 MEM="48G" TIME="24:00:00" JAVA_MEM="8g" PARTITION="cpu_r6515" MAX_RUNNING=32 JOB_NAME=""
 PROFILE=true PROFILE_INTERVAL=15 PILOT=0 SKIP_DONE=false FINALIZE=true FIN_MEM="16G" FIN_TIME="04:00:00"
-JAVA_TOOL_OPTS="" DRY_RUN=false SINGLE_JOB=false ESTIMATES="" SINGLE_OPTS_GIVEN=""
+JAVA_TOOL_OPTS="" DRY_RUN=false SINGLE_JOB=false ESTIMATES="" SINGLE_OPTS_GIVEN="" WAVE_SIZE=0
 SBATCH_EXTRA=()
 STAGE_OVERRIDES=()
 PIPELINE_ARGS=()
@@ -106,6 +114,7 @@ while [[ $# -gt 0 ]]; do
         --estimates)          need_val "$@"; ESTIMATES="$2";         shift 2 ;;
         --stage)              need_val "$@"; STAGE_OVERRIDES+=("$2"); shift 2 ;;
         --single-job)         SINGLE_JOB=true;                       shift   ;;
+        --wave-size)          need_val "$@"; WAVE_SIZE="$2";         shift 2 ;;
         --cpus)               need_val "$@"; CPUS="$2"; SINGLE_OPTS_GIVEN+=" --cpus"; shift 2 ;;
         --mem)                need_val "$@"; MEM="$2";  SINGLE_OPTS_GIVEN+=" --mem";  shift 2 ;;
         --time)               need_val "$@"; TIME="$2"; SINGLE_OPTS_GIVEN+=" --time"; shift 2 ;;
@@ -140,6 +149,7 @@ bash -n "$PIPELINE"      || die "pipeline script has a syntax error: ${PIPELINE}
 [[ "$MAX_RUNNING" =~ ^[0-9]+$ ]]           || die "--max-running must be a whole number"
 [[ "$PROFILE_INTERVAL" =~ ^[1-9][0-9]*$ ]] || die "--profile-interval must be a positive whole number"
 [[ "$PILOT" =~ ^[0-9]+$ ]]                 || die "--pilot must be a whole number"
+[[ "$WAVE_SIZE" =~ ^[0-9]+$ ]]             || die "--wave-size must be a whole number"
 [[ "$MEM" =~ ^[0-9]+[KMGT]?$ ]]            || die "--mem must look like 48G or 49152M"
 [[ "$JAVA_MEM" =~ ^[0-9]+[kmgKMG]$ ]]      || die "--java-mem must look like 8g"
 [[ -z "$ESTIMATES" || -r "$ESTIMATES" ]]   || die "--estimates file not readable: ${ESTIMATES}"
@@ -224,6 +234,7 @@ if [[ "$SINGLE_JOB" != true ]] && ! grep -q -e '--stop-after)' "$PIPELINE"; then
 fi
 if [[ "$SINGLE_JOB" == true ]]; then
     (( ${#STAGE_OVERRIDES[@]} == 0 )) || die "--stage needs the staged mode; with --single-job use --cpus / --mem / --time"
+    (( WAVE_SIZE == 0 )) || die "--wave-size needs the staged mode; with --single-job, --max-running limits the samples in progress"
     [[ -z "$ESTIMATES" ]] || warn "--estimates is used by the staged mode only; ignored with --single-job"
 else
     [[ -z "$SINGLE_OPTS_GIVEN" ]] || die "${SINGLE_OPTS_GIVEN# } apply to --single-job only; in the staged mode use --stage NAME,CPUS[,MEM[,TIME]] (see --help)"
@@ -380,14 +391,24 @@ fi
 bash -n "${SUB}/config.bash" || die "internal error: ${SUB}/config.bash is not valid bash"
 
 # ------------------------------------------------------------------------------ sbatch
-ARRAY_SPEC="0-$(( N - 1 ))"; (( MAX_RUNNING > 0 )) && ARRAY_SPEC+="%${MAX_RUNNING}"
+# waves (staged): equal sizes, task index = line in samples.list, so a wave is a range of array indices
+WAVES=1
+if [[ "$SINGLE_JOB" != true ]] && (( WAVE_SIZE > 0 && WAVE_SIZE < N )); then WAVES=$(( (N + WAVE_SIZE - 1) / WAVE_SIZE )); fi
+WAVE_FIRST=() WAVE_LAST=()
+_base=$(( N / WAVES )) _rem=$(( N % WAVES )) _i=0
+for (( w = 0; w < WAVES; w++ )); do
+    _n=$(( _base + (w < _rem ? 1 : 0) ))
+    WAVE_FIRST+=("$_i"); WAVE_LAST+=("$(( _i + _n - 1 ))"); _i=$(( _i + _n ))
+done
+array_spec() { local a="${WAVE_FIRST[$1]}-${WAVE_LAST[$1]}"; (( MAX_RUNNING > 0 )) && a+="%${MAX_RUNNING}"; printf '%s' "$a"; }
+ARRAY_SPEC="$(array_spec 0)"
 show() { printf '%q ' "$@"; printf '\n'; }
-# stage_cmd STAGE CPUS MEM TIME PREV_ID  -> STAGE_CMD
+# stage_cmd STAGE CPUS MEM TIME DEPENDENCY ARRAY_SPEC  -> STAGE_CMD   (DEPENDENCY e.g. aftercorr:123, or empty)
 stage_cmd() {
     local name="$JOB_NAME"; [[ "$1" != all ]] && name="${JOB_NAME}_$1"
-    STAGE_CMD=(sbatch --parsable --array="$ARRAY_SPEC" --job-name="$name" --partition="$PARTITION"
+    STAGE_CMD=(sbatch --parsable --array="$6" --job-name="$name" --partition="$PARTITION"
                --nodes=1 --ntasks=1 --cpus-per-task="$2" --mem="$3" --time="$4")
-    [[ -n "$5" ]] && STAGE_CMD+=(--dependency="aftercorr:$5" --kill-on-invalid-dep=yes)
+    [[ -n "$5" ]] && STAGE_CMD+=(--dependency="$5" --kill-on-invalid-dep=yes)
     STAGE_CMD+=(--chdir="$RUN_DIR" --output="${RUN_DIR}/slurm_logs/%x_%A_%a.out" --error="${RUN_DIR}/slurm_logs/%x_%A_%a.err"
                 "${SBATCH_EXTRA[@]+"${SBATCH_EXTRA[@]}"}"
                 "${SUB}/bin/twist_array_task.sh" "${SUB}/config.bash" "$1")
@@ -406,7 +427,13 @@ if [[ "$SINGLE_JOB" == true ]]; then
     info "tasks          : ${N} (array ${ARRAY_SPEC}); per task ${CPUS} CPUs, ${MEM}, ${TIME}, java-mem ${JAVA_MEM}; profile=${PROFILE}"
     info "reserved       : $(( N * CPUS )) CPU slots in total, at most $(( (MAX_RUNNING > 0 && MAX_RUNNING < N ? MAX_RUNNING : N) * CPUS )) at the same time"
 else
-    info "mode           : staged, ${#STAGES[@]} job arrays of ${N} task(s) (array ${ARRAY_SPEC}); java-mem ${JAVA_MEM}; profile=${PROFILE}"
+    if (( WAVES == 1 )); then
+        info "mode           : staged, ${#STAGES[@]} job arrays of ${N} task(s) (array ${ARRAY_SPEC}); java-mem ${JAVA_MEM}; profile=${PROFILE}"
+    else
+        info "mode           : staged in ${WAVES} waves, ${#STAGES[@]} job arrays per wave; java-mem ${JAVA_MEM}; profile=${PROFILE}"
+        info "waves          : $(for (( w = 0; w < WAVES; w++ )); do printf '%d: tasks %s (%d)  ' "$(( w + 1 ))" "${WAVE_FIRST[$w]}-${WAVE_LAST[$w]}" "$(( WAVE_LAST[w] - WAVE_FIRST[w] + 1 ))"; done)"
+        info "                 the trim of wave k waits for the align of wave k-1 and the post of wave k-2"
+    fi
     info "largest FASTQ  : ${MAX_GB} GB (time limits cover it)${ESTIMATES:+; estimates: ${ESTIMATES}}"
     for st in "${STAGES[@]}"; do
         info "$(printf '  %-6s steps %-6s %3s CPUs  %6s  %11s  (%s)' "$st" \
@@ -415,15 +442,32 @@ else
     done
 fi
 
+# stage_dep STAGE WAVE PREV_ID  -> the --dependency of that stage array (ALIGN_OF / POST_OF: IDs per wave)
+declare -A ALIGN_OF=() POST_OF=()
+stage_dep() {
+    if [[ "$1" != trim ]]; then printf 'aftercorr:%s' "$3"; return; fi
+    local d=""
+    (( $2 >= 1 )) && d+=":${ALIGN_OF[$(( $2 - 1 ))]}"
+    (( $2 >= 2 )) && d+=":${POST_OF[$(( $2 - 2 ))]}"
+    [[ -n "$d" ]] && printf 'afterany%s' "$d"
+    return 0
+}
+
 if [[ "$DRY_RUN" == true ]]; then
     {
         if [[ "$SINGLE_JOB" == true ]]; then
-            stage_cmd all "$CPUS" "$MEM" "$TIME" ""; show "${STAGE_CMD[@]}"; ids="<ARRAY_JOB_ID>"
+            stage_cmd all "$CPUS" "$MEM" "$TIME" "" "$ARRAY_SPEC"; show "${STAGE_CMD[@]}"; ids="<ARRAY_JOB_ID>"
         else
-            prev="" ids=""
-            for st in "${STAGES[@]}"; do
-                stage_cmd "$st" "${ST_CPUS[$st]}" "${ST_MEM[$st]}" "${ST_TIME[$st]}" "$prev"; show "${STAGE_CMD[@]}"
-                prev="<${st^^}_JOB_ID>"; ids+="${ids:+:}${prev}"
+            ids=""
+            for (( w = 0; w < WAVES; w++ )); do
+                prev=""; tag=""; (( WAVES > 1 )) && tag="_W$(( w + 1 ))"
+                for st in "${STAGES[@]}"; do
+                    stage_cmd "$st" "${ST_CPUS[$st]}" "${ST_MEM[$st]}" "${ST_TIME[$st]}" "$(stage_dep "$st" "$w" "$prev")" "$(array_spec "$w")"
+                    show "${STAGE_CMD[@]}"
+                    prev="<${st^^}${tag}_JOB_ID>"; ids+="${ids:+:}${prev}"
+                    [[ "$st" == align ]] && ALIGN_OF[$w]="$prev"
+                    [[ "$st" == post ]] && POST_OF[$w]="$prev"
+                done
             done
         fi
         if [[ "$FINALIZE" == true ]]; then fin_cmd "$ids"; show "${FIN_CMD[@]}"; fi
@@ -434,16 +478,21 @@ fi
 command -v sbatch >/dev/null 2>&1 || die "sbatch not found (run this on the cluster login node)"
 
 : > "${SUB}/sbatch_commands.txt"
-IDS=() prev=""
-for st in "${RUN_STAGES[@]}"; do
-    if [[ "$st" == all ]]; then stage_cmd all "$CPUS" "$MEM" "$TIME" ""
-    else stage_cmd "$st" "${ST_CPUS[$st]}" "${ST_MEM[$st]}" "${ST_TIME[$st]}" "$prev"; fi
-    _id="$("${STAGE_CMD[@]}")" || die "sbatch (${st}) failed$( (( ${#IDS[@]} > 0 )) && printf '; already submitted, cancel with: scancel %s' "${IDS[*]}" )"
-    _id="${_id%%;*}"
-    show "${STAGE_CMD[@]}" >> "${SUB}/sbatch_commands.txt"
-    printf '%s\t%s\n' "$st" "$_id" >> "${SUB}/array_job_ids.tsv"
-    info "$(printf 'array %-6s: %s' "$st" "$_id")"
-    IDS+=("$_id"); prev="$_id"
+IDS=()
+for (( w = 0; w < WAVES; w++ )); do
+    prev=""
+    for st in "${RUN_STAGES[@]}"; do
+        if [[ "$st" == all ]]; then stage_cmd all "$CPUS" "$MEM" "$TIME" "" "$ARRAY_SPEC"
+        else stage_cmd "$st" "${ST_CPUS[$st]}" "${ST_MEM[$st]}" "${ST_TIME[$st]}" "$(stage_dep "$st" "$w" "$prev")" "$(array_spec "$w")"; fi
+        _id="$("${STAGE_CMD[@]}")" || die "sbatch (${st}, wave $(( w + 1 ))) failed$( (( ${#IDS[@]} > 0 )) && printf '; already submitted, cancel with: scancel %s' "${IDS[*]}" )"
+        _id="${_id%%;*}"
+        show "${STAGE_CMD[@]}" >> "${SUB}/sbatch_commands.txt"
+        printf '%s\t%s\t%s\n' "$st" "$_id" "$(( w + 1 ))" >> "${SUB}/array_job_ids.tsv"
+        info "$(printf 'array %-6s: %s' "$st" "$_id")$( (( WAVES > 1 )) && printf '  (wave %d, tasks %s)' "$(( w + 1 ))" "${WAVE_FIRST[$w]}-${WAVE_LAST[$w]}" )"
+        IDS+=("$_id"); prev="$_id"
+        [[ "$st" == align ]] && ALIGN_OF[$w]="$_id"
+        [[ "$st" == post ]] && POST_OF[$w]="$_id"
+    done
 done
 ARRAY_ID="${IDS[0]}"
 _all_ids="$(IFS=:; echo "${IDS[*]}")"

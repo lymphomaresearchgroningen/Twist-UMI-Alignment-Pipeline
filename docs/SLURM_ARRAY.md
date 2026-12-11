@@ -91,6 +91,22 @@ bash slurm/submit_twist_array.sh \
 - Consensus mode (`--mode consensus`) aligns a second time in steps 14-18, which fall in the post stage with
   4 CPUs. Give that stage more with `--stage post,16`.
 
+### Waves: disk space of a large submission
+
+Between the stages a sample keeps its large intermediate files on disk until step 09, at the start of post:
+after prep the unaligned BAM with the UMIs (fgbio writes it with `--compression=1`) and the FASTQs for the
+aligner, after align that BAM and the aligned BAM. With `--cleanup-intermediate` each file is removed as soon
+as the next step has used it, but only the sample's own stage can do that. Trim and prep are fast and post is
+slow, so without a limit nearly every sample of a large submission can be waiting with those files at the same
+time. In a batch job at most `--parallel-samples` samples were in progress.
+
+`--wave-size N` splits the samples into waves of about N (equal sizes; a wave is a range of task indices). The
+trim of wave k waits until the align of wave k-1 and the post of wave k-2 have ended (`afterany`: also when
+tasks failed). At most two waves are in progress, and only one of them before post. Choose N so that two waves
+of intermediate files fit on the disk. The sizes of those files are in the "Removed:" lines that
+`--cleanup-intermediate` writes in the sample logs of an earlier run (relate them to the FASTQ size of the
+sample). A smaller N uses less disk and takes longer.
+
 ### Resources per stage
 
 The defaults are assumptions, not measurements: 24:00:00 per stage, memory as in the table. With
@@ -135,7 +151,8 @@ the highest over the profiled samples, per GB of FASTQ. A run needs profiling (t
                                when the last task ended OK in an earlier stage (its later stages did not run)
   slurm_logs/                  <job>_<stage>_<arrayjob>_<task>.out/.err and the finalize log
   submissions/<stamp>/         config.bash, samples.list, fastq_sizes.tsv, the sbatch commands,
-                               array_job_ids.tsv, and frozen copies of the pipeline and helper scripts
+                               array_job_ids.tsv (stage, job ID, wave), and frozen copies of the pipeline
+                               and helper scripts
                                (editing the repo does not affect queued tasks)
 ```
 

@@ -188,9 +188,10 @@ bash slurm/submit_twist_array.sh \
   --mode dedup --vcr --bg-qc --cleanup-intermediate
 ```
 
-See [docs/SLURM_ARRAY.md](docs/SLURM_ARRAY.md) for the stages and their resources (`--estimates`, `--stage`,
-`--single-job`), the full run, resume (`--skip-done`), the resource profile and `slurm/sacct_report.sh` (CPU and
-memory efficiency of any finished job).
+For a large submission, `--wave-size N` limits how many samples keep their intermediate files on disk at the
+same time. See [docs/SLURM_ARRAY.md](docs/SLURM_ARRAY.md) for the stages and their resources (`--estimates`,
+`--stage`, `--wave-size`, `--single-job`), the full run, resume (`--skip-done`), the resource profile and
+`slurm/sacct_report.sh` (CPU and memory efficiency of any finished job).
 
 ### Deduplication mode with BQSR and error-rate analysis
 
